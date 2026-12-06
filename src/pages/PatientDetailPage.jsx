@@ -1,11 +1,14 @@
 // src/pages/PatientDetailPage.jsx
 import { useEffect, useState } from "react";
 import { useParams, useNavigate, Link } from "react-router-dom";
+import { QRCodeSVG } from "qrcode.react";
 import { supabase } from "../lib/supabaseClient";
 import ConsentModal from "../components/ConsentModal";
 import { CONSENT_TEMPLATES } from "../constants/consentTemplates";
 import { generateConsentPdf } from "../utils/generateConsentPdf";
 import { useClinic } from "../context/ClinicContext";
+
+const CARNET_BASE_URL = "https://agenda-salud-one.vercel.app";
 
 function formatDateTime(isoString) {
   if (!isoString) return "";
@@ -52,6 +55,14 @@ function calculateAge(dateValue) {
   return age;
 }
 
+function formatWhatsAppPhone(rawPhone) {
+  if (!rawPhone) return "";
+  const digits = String(rawPhone).replace(/\D/g, "");
+  if (!digits) return "";
+  if (digits.length === 10) return `52${digits}`;
+  return digits;
+}
+
 export default function PatientDetailPage() {
   const { id } = useParams();
   const navigate = useNavigate();
@@ -87,9 +98,75 @@ export default function PatientDetailPage() {
 
   const [deletingPatient, setDeletingPatient] = useState(false);
 
+  // Estado para el modal del Carnet QR
+  const [isQrOpen, setIsQrOpen] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
+
   const guardNoPerm = (msg = "No tienes permisos para realizar esta acción.") => {
     alert(msg);
     return false;
+  };
+
+  const ensureCarnetToken = async (targetPatient) => {
+    if (targetPatient?.carnet_token) return targetPatient.carnet_token;
+
+    const newToken =
+      typeof crypto !== "undefined" && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+    const { error } = await supabase
+      .from("patients")
+      .update({ carnet_token: newToken })
+      .eq("id", targetPatient.id);
+
+    if (error) {
+      console.error("Error asignando carnet_token:", error);
+      throw error;
+    }
+
+    setPatient((prev) => (prev ? { ...prev, carnet_token: newToken } : prev));
+    return newToken;
+  };
+
+  const handleOpenQrModal = async () => {
+    if (!patient) return;
+    try {
+      await ensureCarnetToken(patient);
+      setCopiedLink(false);
+      setIsQrOpen(true);
+    } catch {
+      alert("No se pudo generar el enlace del Carnet QR.");
+    }
+  };
+
+  const carnetUrl = patient?.carnet_token
+    ? `${CARNET_BASE_URL}/carnet/${patient.carnet_token}`
+    : "";
+
+  const handleCopyCarnetUrl = async () => {
+    if (!carnetUrl) return;
+    try {
+      await navigator.clipboard.writeText(carnetUrl);
+      setCopiedLink(true);
+      setTimeout(() => setCopiedLink(false), 2500);
+    } catch {
+      alert(`Enlace del carnet: ${carnetUrl}`);
+    }
+  };
+
+  const handleShareWhatsApp = () => {
+    if (!carnetUrl || !patient) return;
+    const phone = formatWhatsAppPhone(patient.phone);
+    const message = encodeURIComponent(
+      `Hola ${patient.name}, aquí tienes tu Carnet Digital de ${
+        activeClinic?.name || "tu clínica"
+      } para consultar tu próxima cita y pagos:\n${carnetUrl}`
+    );
+    const url = phone
+      ? `https://wa.me/${phone}?text=${message}`
+      : `https://wa.me/?text=${message}`;
+    window.open(url, "_blank", "noopener,noreferrer");
   };
 
   const handleDeleteConsent = async (consentId) => {
@@ -407,6 +484,7 @@ export default function PatientDetailPage() {
             tags,
             dentist_id,
             clinic_id,
+            carnet_token,
             created_at
           `
           )
@@ -640,16 +718,26 @@ export default function PatientDetailPage() {
             </div>
           )}
 
-          {canDeletePatient && (
+          <div className="flex flex-wrap items-center gap-2 mt-2">
             <button
               type="button"
-              onClick={handleDeletePatient}
-              disabled={deletingPatient}
-              className="whitespace-nowrap mt-2 inline-flex items-center rounded-xl border border-rose-300 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-60"
+              onClick={handleOpenQrModal}
+              className="whitespace-nowrap inline-flex items-center rounded-xl bg-teal-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-teal-700"
             >
-              {deletingPatient ? "Eliminando…" : "Eliminar paciente"}
+              Carnet QR
             </button>
-          )}
+
+            {canDeletePatient && (
+              <button
+                type="button"
+                onClick={handleDeletePatient}
+                disabled={deletingPatient}
+                className="whitespace-nowrap inline-flex items-center rounded-xl border border-rose-300 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-60"
+              >
+                {deletingPatient ? "Eliminando…" : "Eliminar paciente"}
+              </button>
+            )}
+          </div>
         </div>
       </div>
 
@@ -1130,6 +1218,57 @@ export default function PatientDetailPage() {
           )}
         </div>
       </div>
+
+      {/* Modal Carnet QR */}
+      {isQrOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-xl max-w-sm w-full p-5 text-center space-y-4">
+            <div className="flex items-start justify-between gap-2 text-left">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Carnet Digital del Paciente
+                </h3>
+                <p className="text-xs text-slate-500">{patient.name}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsQrOpen(false)}
+                className="text-slate-400 hover:text-slate-700 text-sm px-2 py-0.5 rounded-lg"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 flex flex-col items-center justify-center">
+              {carnetUrl && <QRCodeSVG value={carnetUrl} size={180} level="M" />}
+              <p className="text-[11px] text-slate-500 mt-3 break-all">{carnetUrl}</p>
+            </div>
+
+            <p className="text-xs text-slate-600">
+              Al escanear este código desde su celular, el paciente verá su próxima cita y pagos
+              realizados sin iniciar sesión.
+            </p>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={handleCopyCarnetUrl}
+                className="text-xs font-medium px-3 py-2 rounded-xl border border-slate-300 text-slate-800 hover:bg-slate-50"
+              >
+                {copiedLink ? "¡Copiado!" : "Copiar enlace"}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleShareWhatsApp}
+                className="text-xs font-medium px-3 py-2 rounded-xl bg-emerald-600 text-white hover:bg-emerald-700"
+              >
+                Enviar por WhatsApp
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {isConsentOpen && canWriteConsents && (
         <ConsentModal

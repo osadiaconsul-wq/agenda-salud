@@ -8,6 +8,7 @@ import AgendaPage from "./pages/AgendaPage";
 import PatientsPage from "./pages/PatientsPage";
 import PaymentsPage from "./pages/PaymentsPage";
 import PatientDetailPage from "./pages/PatientDetailPage";
+import PatientCarnetPage from "./pages/PatientCarnetPage";
 import ClinicPage from "./pages/ClinicPage";
 import AuthPage from "./pages/AuthPage";
 import HistoriaClinicaPage from "./pages/HistoriaClinicaPage";
@@ -325,6 +326,7 @@ export default function App() {
   if (!user) {
     return (
       <Routes>
+        <Route path="/carnet/:token" element={<PatientCarnetPage />} />
         <Route path="/auth/update-password" element={<UpdatePasswordPage />} />
         <Route path="*" element={<AuthPage />} />
       </Routes>
@@ -332,32 +334,40 @@ export default function App() {
   }
 
   return (
-    <AppLayout>
-      <Routes>
-        <Route path="/" element={<ClinicPage />} />
-        <Route path="/agenda" element={<AgendaPage />} />
-        <Route path="/pacientes" element={<PatientsPage />} />
-        <Route path="/pacientes/:id" element={<PatientDetailPage />} />
-        <Route path="/historia-clinica" element={<HistoriaClinicaPage />} />
-        <Route path="/pagos" element={<PaymentsPage />} />
+    <Routes>
+      <Route path="/carnet/:token" element={<PatientCarnetPage />} />
+      <Route
+        path="*"
+        element={
+          <AppLayout>
+            <Routes>
+              <Route path="/" element={<ClinicPage />} />
+              <Route path="/agenda" element={<AgendaPage />} />
+              <Route path="/pacientes" element={<PatientsPage />} />
+              <Route path="/pacientes/:id" element={<PatientDetailPage />} />
+              <Route path="/historia-clinica" element={<HistoriaClinicaPage />} />
+              <Route path="/pagos" element={<PaymentsPage />} />
 
-        <Route
-          path="/bitacora"
-          element={
-            <RequireAdmin>
-              <AuditLogPage />
-            </RequireAdmin>
-          }
-        />
-        <Route
-          path="/equipo"
-          element={
-            <RequireAdmin>
-              <TeamPage />
-            </RequireAdmin>
-          }
-        />
-      </Routes>
-    </AppLayout>
+              <Route
+                path="/bitacora"
+                element={
+                  <RequireAdmin>
+                    <AuditLogPage />
+                  </RequireAdmin>
+                }
+              />
+              <Route
+                path="/equipo"
+                element={
+                  <RequireAdmin>
+                    <TeamPage />
+                  </RequireAdmin>
+                }
+              />
+            </Routes>
+          </AppLayout>
+        }
+      />
+    </Routes>
   );
 }
