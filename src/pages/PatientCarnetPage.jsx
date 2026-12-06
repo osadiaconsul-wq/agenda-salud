@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
-import { useParams } from 'wouter';
+import { useEffect, useMemo, useState } from "react";
+import { useParams } from "react-router-dom";
 import {
   Calendar,
   CheckCircle2,
@@ -10,74 +10,73 @@ import {
   Phone,
   ShieldAlert,
   User,
-} from 'lucide-react';
-import { supabase } from '../lib/supabaseClient';
+} from "lucide-react";
+import { supabase } from "../lib/supabaseClient";
 
 function formatMoney(amount) {
   const num = Number(amount || 0);
-  return new Intl.NumberFormat('es-MX', {
-    style: 'currency',
-    currency: 'MXN',
+  return new Intl.NumberFormat("es-MX", {
+    style: "currency",
+    currency: "MXN",
     maximumFractionDigits: 2,
   }).format(num);
 }
 
 function formatDateTime(value) {
-  if (!value) return 'Por confirmar';
+  if (!value) return "Por confirmar";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return String(value);
-  return new Intl.DateTimeFormat('es-MX', {
-    weekday: 'short',
-    day: 'numeric',
-    month: 'short',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
+  return new Intl.DateTimeFormat("es-MX", {
+    weekday: "short",
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
   }).format(date);
 }
 
 function formatDateOnly(value) {
-  if (!value) return '—';
+  if (!value) return "—";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return String(value);
-  return new Intl.DateTimeFormat('es-MX', {
-    day: 'numeric',
-    month: 'short',
-    year: 'numeric',
+  return new Intl.DateTimeFormat("es-MX", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
   }).format(date);
 }
 
 function cleanPhoneForWhatsApp(rawPhone) {
-  if (!rawPhone) return '';
-  const digits = String(rawPhone).replace(/\D/g, '');
-  if (!digits) return '';
+  if (!rawPhone) return "";
+  const digits = String(rawPhone).replace(/\D/g, "");
+  if (!digits) return "";
   if (digits.length === 10) return `52${digits}`;
   return digits;
 }
 
 export default function PatientCarnetPage() {
-  const params = useParams();
-  const token = params?.token || '';
+  const { token } = useParams();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [errorMsg, setErrorMsg] = useState('');
+  const [errorMsg, setErrorMsg] = useState("");
 
   useEffect(() => {
     let active = true;
 
     async function loadCarnet() {
       setLoading(true);
-      setErrorMsg('');
+      setErrorMsg("");
 
       if (!token) {
         if (active) {
-          setErrorMsg('Enlace de carnet no válido.');
+          setErrorMsg("Enlace de carnet no válido.");
           setLoading(false);
         }
         return;
       }
 
-      const { data: rpcData, error } = await supabase.rpc('get_patient_carnet', {
+      const { data: rpcData, error } = await supabase.rpc("get_patient_carnet", {
         p_token: token,
       });
 
@@ -85,7 +84,7 @@ export default function PatientCarnetPage() {
 
       if (error || !rpcData) {
         setErrorMsg(
-          'No se encontró este carnet o el enlace ya no está disponible. Solicita un nuevo código QR en tu clínica.'
+          "No se encontró este carnet o el enlace ya no está disponible. Solicita un nuevo código QR en tu clínica."
         );
         setLoading(false);
         return;
@@ -108,8 +107,8 @@ export default function PatientCarnetPage() {
 
     const upcoming = appointments
       .filter((a) => {
-        const status = String(a.status || '').toLowerCase();
-        const isCancelled = status.includes('cancel');
+        const status = String(a.status || "").toLowerCase();
+        const isCancelled = status.includes("cancel");
         const ts = a.scheduled_at ? new Date(a.scheduled_at).getTime() : 0;
         return !isCancelled && ts >= now - 30 * 60 * 1000;
       })
@@ -155,8 +154,8 @@ export default function PatientCarnetPage() {
   const { patient, clinic, dentist } = data;
   const clinicWhatsApp = cleanPhoneForWhatsApp(clinic?.whatsapp || clinic?.phone);
   const waText = encodeURIComponent(
-    `Hola ${clinic?.name || 'clínica'}, soy ${patient.name} (Expediente: ${
-      patient.expediente || 'S/N'
+    `Hola ${clinic?.name || "clínica"}, soy ${patient.name} (Expediente: ${
+      patient.expediente || "S/N"
     }). Les escribo desde mi Carnet Digital.`
   );
 
@@ -177,7 +176,7 @@ export default function PatientCarnetPage() {
               )}
             </div>
             <h1 className="text-xl font-bold mt-2.5 leading-tight">
-              {clinic?.name || 'Consultorio Dental'}
+              {clinic?.name || "Consultorio Dental"}
             </h1>
             {clinic?.address && (
               <p className="text-xs text-teal-100 flex items-start gap-1.5 mt-1.5">
@@ -198,7 +197,7 @@ export default function PatientCarnetPage() {
                 {dentist?.full_name && (
                   <p className="text-xs text-slate-600 mt-0.5">
                     Odontólogo: <span className="font-semibold">{dentist.full_name}</span>
-                    {dentist.cedula ? ` · Céd. ${dentist.cedula}` : ''}
+                    {dentist.cedula ? ` · Céd. ${dentist.cedula}` : ""}
                   </p>
                 )}
               </div>
@@ -210,11 +209,11 @@ export default function PatientCarnetPage() {
                 <div>
                   <span className="font-semibold">Aviso clínico registrado: </span>
                   {[
-                    patient.has_allergies ? 'Alergias' : null,
-                    patient.has_conditions ? 'Condiciones médicas' : null,
+                    patient.has_allergies ? "Alergias" : null,
+                    patient.has_conditions ? "Condiciones médicas" : null,
                   ]
                     .filter(Boolean)
-                    .join(' y ')}
+                    .join(" y ")}
                   . Confírmalo siempre con tu odontólogo.
                 </div>
               </div>
@@ -265,8 +264,8 @@ export default function PatientCarnetPage() {
                 {formatDateTime(nextAppointment.scheduled_at)}
               </p>
               <p className="text-xs text-slate-600 mt-1">
-                Motivo:{' '}
-                <span className="font-medium">{nextAppointment.reason || 'Consulta dental'}</span>
+                Motivo:{" "}
+                <span className="font-medium">{nextAppointment.reason || "Consulta dental"}</span>
               </p>
             </div>
           ) : (
@@ -291,7 +290,7 @@ export default function PatientCarnetPage() {
                       <p className="font-medium text-slate-700">
                         {formatDateTime(appt.scheduled_at)}
                       </p>
-                      <p className="text-[11px] text-slate-500">{appt.reason || 'Consulta'}</p>
+                      <p className="text-[11px] text-slate-500">{appt.reason || "Consulta"}</p>
                     </div>
                     <span className="text-[11px] text-slate-500 font-medium">{appt.status}</span>
                   </div>
@@ -330,7 +329,7 @@ export default function PatientCarnetPage() {
                     <div>
                       <p className="text-xs font-semibold text-slate-800">
                         {formatDateOnly(pay.paid_at)}
-                        {pay.method ? ` · ${pay.method}` : ''}
+                        {pay.method ? ` · ${pay.method}` : ""}
                       </p>
                       {pay.notes && (
                         <p className="text-[11px] text-slate-500 mt-0.5">{pay.notes}</p>
