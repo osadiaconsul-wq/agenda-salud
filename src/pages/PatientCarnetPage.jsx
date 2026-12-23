@@ -60,7 +60,11 @@ function getStatusBadgeStyle(status) {
   if (normalized.includes("cancel")) {
     return "bg-rose-50 text-rose-700 border border-rose-200";
   }
-  if (normalized.includes("complet") || normalized.includes("realiz") || normalized.includes("atendid")) {
+  if (
+    normalized.includes("complet") ||
+    normalized.includes("realiz") ||
+    normalized.includes("atendid")
+  ) {
     return "bg-emerald-50 text-emerald-700 border border-emerald-200";
   }
   if (normalized.includes("confirm")) {
@@ -226,7 +230,6 @@ export default function PatientCarnetPage() {
     return `https://wa.me/${phone}?text=${text}`;
   };
 
-  const primaryWaUrl = buildWaUrl(clinic);
   const nextApptWaUrl = nextAppointment
     ? buildWaUrl(
         nextClinic,
@@ -307,28 +310,17 @@ export default function PatientCarnetPage() {
               </div>
             )}
 
-            <div className="grid grid-cols-2 gap-2.5 pt-1">
-              {primaryWaUrl && (
-                <a
-                  href={primaryWaUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold py-2.5 px-3 rounded-xl transition"
-                >
-                  <MessageCircle className="w-4 h-4" />
-                  WhatsApp clínica
-                </a>
-              )}
-              {clinic?.phone && (
+            {clinic?.phone && (
+              <div className="pt-1">
                 <a
                   href={`tel:${clinic.phone}`}
-                  className="flex items-center justify-center gap-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold py-2.5 px-3 rounded-xl transition"
+                  className="w-full flex items-center justify-center gap-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold py-2.5 px-3 rounded-xl transition"
                 >
                   <Phone className="w-4 h-4" />
-                  Llamar
+                  Llamar a la clínica
                 </a>
-              )}
-            </div>
+              </div>
+            )}
           </div>
         </div>
 
