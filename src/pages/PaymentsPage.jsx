@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { supabase } from "../lib/supabaseClient";
 import { useClinic } from "../context/ClinicContext";
 import PatientSearchSelect from "../components/PatientSearchSelect";
+import { useSubmitLock } from "../hooks/useSubmitLock";
 
 function formatDateTime(isoString) {
   if (!isoString) return "";
@@ -97,9 +98,11 @@ export default function PaymentsPage() {
     isClinicAdmin,
     membershipLoading,
   } = useClinic();
+  const { isSubmitting: isSavingPayment, runLocked: runPaymentLock } = useSubmitLock();
 
   const [payments, setPayments] = useState([]);
   const [patients, setPatients] = useState([]);
+  const [clinicNameById, setClinicNameById] = useState({});
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState("");
 
@@ -140,6 +143,7 @@ export default function PaymentsPage() {
     if (!activeClinic) {
       setPayments([]);
       setPatients([]);
+      setClinicNameById({});
       setIsLoading(false);
       return;
     }
@@ -156,36 +160,94 @@ export default function PaymentsPage() {
       setIsLoading(true);
       setError("");
 
-      const { data: patientsData, error: patientsError } = await supabase
-        .from("patients")
-        .select("id, name, expediente, clinic_id")
-        .eq("clinic_id", activeClinic.id)
-        .order("name", { ascending: true });
-
-      if (patientsError) throw patientsError;
-
-      const { data: paymentsData, error: paymentsError } = await supabase
-        .from("payments")
+      const { data: linksData, error: linksError } = await supabase
+        .from("patient_clinics")
         .select(
           `
-          id,
-          patient_id,
-          amount,
-          method,
-          paid_at,
-          notes,
-          created_at,
-          clinic_id,
+          expediente,
           patient:patients ( id, name, expediente, clinic_id )
         `
         )
-        .eq("clinic_id", activeClinic.id)
-        .order("paid_at", { ascending: false });
+        .eq("clinic_id", activeClinic.id);
+
+      if (linksError) throw linksError;
+
+      const expedienteByPatientId = new Map();
+      const mergedPatients = (linksData || [])
+        .filter((row) => row.patient)
+        .map((row) => {
+          const exp = row.expediente ?? row.patient.expediente ?? "";
+          expedienteByPatientId.set(row.patient.id, exp);
+          return {
+            ...row.patient,
+            expediente: exp,
+            clinic_id: activeClinic.id,
+          };
+        })
+        .sort((a, b) => (a.name || "").localeCompare(b.name || "", "es"));
+
+      const linkedPatientIds = mergedPatients.map((p) => p.id);
+
+      const { data: paymentsData, error: paymentsError } =
+        linkedPatientIds.length > 0
+          ? await supabase
+              .from("payments")
+              .select(
+                `
+                id,
+                patient_id,
+                amount,
+                method,
+                paid_at,
+                notes,
+                created_at,
+                clinic_id,
+                patient:patients ( id, name, expediente, clinic_id )
+              `
+              )
+              .in("patient_id", linkedPatientIds)
+              .order("paid_at", { ascending: false })
+          : { data: [], error: null };
 
       if (paymentsError) throw paymentsError;
 
-      setPatients(patientsData || []);
-      setPayments(paymentsData || []);
+      const clinicIds = Array.from(
+        new Set(
+          [
+            activeClinic.id,
+            ...(paymentsData || []).map((pay) => pay.clinic_id),
+          ].filter(Boolean)
+        )
+      );
+
+      if (clinicIds.length > 0) {
+        const { data: clinicsData } = await supabase
+          .from("clinics")
+          .select("id, name")
+          .in("id", clinicIds);
+
+        const map = {};
+        (clinicsData || []).forEach((c) => {
+          map[c.id] = c.name;
+        });
+        setClinicNameById(map);
+      }
+
+      const normalizedPayments = (paymentsData || []).map((pay) => ({
+        ...pay,
+        patient: pay.patient
+          ? {
+              ...pay.patient,
+              expediente:
+                expedienteByPatientId.get(pay.patient_id) ??
+                pay.patient.expediente ??
+                "",
+            }
+          : null,
+      }));
+
+      setPatients(mergedPatients);
+      setPayments(normalizedPayments);
     } catch (err) {
       console.error("Error cargando pagos:", err);
       const msg =
@@ -238,82 +300,85 @@ export default function PaymentsPage() {
   };
 
   const closeModal = () => {
+    if (isSavingPayment) return;
     setIsModalOpen(false);
   };
 
   const handleSubmitPayment = async (e) => {
     e.preventDefault();
 
-    if (!activeClinic) {
-      alert("Selecciona una clínica antes de guardar pagos.");
-      return;
-    }
-
-    if (!canWritePayments) {
-      alert("No tienes permiso para guardar pagos.");
-      return;
-    }
-
-    if (!formPatientId) {
-      alert("Selecciona un paciente.");
-      return;
-    }
-    if (!formAmount || Number(formAmount) <= 0) {
-      alert("Ingresa un monto válido.");
-      return;
-    }
-    if (!formPaidAt) {
-      alert("Selecciona una fecha y hora de pago.");
-      return;
-    }
-
-    const paidAtDate = new Date(formPaidAt);
-    if (Number.isNaN(paidAtDate.getTime())) {
-      alert("Fecha y hora de pago inválida.");
-      return;
-    }
-
-    const payload = {
-      patient_id: formPatientId,
-      amount: Number(formAmount),
-      method: formMethod || "Otro",
-      paid_at: paidAtDate.toISOString(),
-      notes: formNotes || null,
-      clinic_id: activeClinic.id,
-    };
-
-    try {
-      setError("");
-
-      if (mode === "create") {
-        const { error } = await supabase.from("payments").insert([payload]);
-        if (error) throw error;
-      } else if (mode === "edit" && editingPayment) {
-        const { error } = await supabase
-          .from("payments")
-          .update(payload)
-          .eq("id", editingPayment.id);
-        if (error) throw error;
+    await runPaymentLock(async () => {
+      if (!activeClinic) {
+        alert("Selecciona una clínica antes de guardar pagos.");
+        return;
       }
 
-      await fetchAll();
-      closeModal();
-    } catch (err) {
-      console.error(
-        `Error al ${mode === "create" ? "crear" : "actualizar"} el pago:`,
-        err
-      );
+      if (!canWritePayments) {
+        alert("No tienes permiso para guardar pagos.");
+        return;
+      }
 
-      const msg =
-        err?.code === "42501" || /permission|denied|forbidden|rls/i.test(err?.message || "")
-          ? "No tienes permiso para realizar esta acción en pagos."
-          : err?.message || "Error al guardar el pago.";
+      if (!formPatientId) {
+        alert("Selecciona un paciente.");
+        return;
+      }
+      if (!formAmount || Number(formAmount) <= 0) {
+        alert("Ingresa un monto válido.");
+        return;
+      }
+      if (!formPaidAt) {
+        alert("Selecciona una fecha y hora de pago.");
+        return;
+      }
 
-      setError(msg);
-      alert(
-        `Error al ${mode === "create" ? "crear" : "actualizar"} el pago: ${msg}`
-      );
-    }
+      const paidAtDate = new Date(formPaidAt);
+      if (Number.isNaN(paidAtDate.getTime())) {
+        alert("Fecha y hora de pago inválida.");
+        return;
+      }
+
+      const payload = {
+        patient_id: formPatientId,
+        amount: Number(formAmount),
+        method: formMethod || "Otro",
+        paid_at: paidAtDate.toISOString(),
+        notes: formNotes || null,
+        clinic_id: activeClinic.id,
+      };
+
+      try {
+        setError("");
+
+        if (mode === "create") {
+          const { error } = await supabase.from("payments").insert([payload]);
+          if (error) throw error;
+        } else if (mode === "edit" && editingPayment) {
+          const { error } = await supabase
+            .from("payments")
+            .update(payload)
+            .eq("id", editingPayment.id);
+          if (error) throw error;
+        }
+
+        setIsModalOpen(false);
+        await fetchAll();
+      } catch (err) {
+        console.error(
+          `Error al ${mode === "create" ? "crear" : "actualizar"} el pago:`,
+          err
+        );
+
+        const msg =
+          err?.code === "42501" || /permission|denied|forbidden|rls/i.test(err?.message || "")
+            ? "No tienes permiso para realizar esta acción en pagos."
+            : err?.message || "Error al guardar el pago.";
+
+        setError(msg);
+        alert(
+          `Error al ${mode === "create" ? "crear" : "actualizar"} el pago: ${msg}`
+        );
+      }
+    });
   };
 
   const handleDeletePayment = async (payment) => {
@@ -403,7 +468,6 @@ export default function PaymentsPage() {
 
   return (
     <div className="p-3 sm:p-6 md:p-8 min-w-0">
-      {/* Encabezado */}
       <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 mb-6">
         <div className="min-w-0">
           <h1 className="text-2xl sm:text-3xl font-semibold text-slate-900 mb-1">Pagos</h1>
@@ -466,7 +530,6 @@ export default function PaymentsPage() {
         </div>
       ) : (
         <>
-          {/* Filtros por paciente y fecha */}
           <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-3.5 sm:p-4 mb-6">
             <div className="flex flex-col md:flex-row md:items-end md:justify-between gap-4">
               <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-end gap-3 sm:gap-4 flex-1">
@@ -541,7 +604,6 @@ export default function PaymentsPage() {
             </div>
           </div>
 
-          {/* Tarjetas de resumen */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-6">
             <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm min-w-0">
               <div className="text-xs font-medium text-slate-500 mb-1">
@@ -589,7 +651,6 @@ export default function PaymentsPage() {
             </div>
           </div>
 
-          {/* Historial de pagos */}
           <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden min-w-0">
             <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
               <h2 className="text-sm font-semibold text-slate-800">
@@ -620,6 +681,7 @@ export default function PaymentsPage() {
               <div className="p-3 sm:p-0 sm:divide-y sm:divide-slate-100 space-y-3 sm:space-y-0 bg-slate-50/50 sm:bg-white">
                 {filteredPayments.map((p) => {
                   const isDeleting = deletingId === p.id;
+                  const clinicLabel = p.clinic_id ? clinicNameById[p.clinic_id] : null;
 
                   return (
                     <div
@@ -634,6 +696,11 @@ export default function PaymentsPage() {
                           {p.patient?.expediente && (
                             <span className="whitespace-nowrap text-[11px] px-2 py-0.5 rounded-full bg-sky-50 text-sky-700 border border-sky-200">
                               Exp. {p.patient.expediente}
+                            </span>
+                          )}
+                          {clinicLabel && (
+                            <span className="whitespace-nowrap text-[11px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200">
+                              {clinicLabel}
                             </span>
                           )}
                           <span className="whitespace-nowrap text-xs px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">
@@ -655,7 +722,7 @@ export default function PaymentsPage() {
                           <button
                             type="button"
                             onClick={() => openEditModal(p)}
-                            disabled={isDeleting}
+                            disabled={isDeleting || isSavingPayment}
                             className="whitespace-nowrap shrink-0 text-xs px-3 py-1.5 rounded-xl border border-slate-300 text-slate-700 hover:bg-slate-50 disabled:opacity-60"
                           >
                             Editar
@@ -665,7 +732,7 @@ export default function PaymentsPage() {
                             <button
                               type="button"
                               onClick={() => handleDeletePayment(p)}
-                              disabled={isDeleting}
+                              disabled={isDeleting || isSavingPayment}
                               className="whitespace-nowrap shrink-0 text-xs px-3 py-1.5 rounded-xl border border-red-400 text-red-500 hover:bg-red-50 disabled:opacity-60"
                             >
                               {isDeleting ? "Eliminando…" : "Eliminar"}
@@ -680,7 +747,6 @@ export default function PaymentsPage() {
             )}
           </div>
 
-          {/* Modal Crear / Editar pago */}
           {isModalOpen && canWritePayments && (
             <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/30 backdrop-blur-sm p-3 sm:p-4 overflow-y-auto">
               <div className="bg-white rounded-2xl shadow-xl w-full max-w-lg p-4 sm:p-6 max-h-[90vh] overflow-y-auto">
@@ -764,16 +830,22 @@ export default function PaymentsPage() {
                   <div className="flex justify-end gap-3 pt-2">
                     <button
                       type="button"
+                      disabled={isSavingPayment}
                       onClick={closeModal}
-                      className="whitespace-nowrap px-4 py-2 text-sm rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50"
+                      className="whitespace-nowrap px-4 py-2 text-sm rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 disabled:opacity-50"
                     >
                       Cancelar
                     </button>
                     <button
                       type="submit"
-                      className="whitespace-nowrap px-4 py-2 text-sm rounded-lg bg-emerald-500 text-white font-medium hover:bg-emerald-600"
+                      disabled={isSavingPayment}
+                      className="whitespace-nowrap px-4 py-2 text-sm rounded-lg bg-emerald-500 text-white font-medium hover:bg-emerald-600 disabled:opacity-50"
                     >
-                      {mode === "create" ? "Guardar pago" : "Guardar cambios"}
+                      {isSavingPayment
+                        ? "Guardando..."
+                        : mode === "create"
+                        ? "Guardar pago"
+                        : "Guardar cambios"}
                     </button>
                   </div>
                 </form>

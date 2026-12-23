@@ -82,7 +82,16 @@ export default function PatientCarnetPage() {
 
       if (!active) return;
 
-      if (error || !rpcData) {
+      if (error) {
+        console.error("Error RPC get_patient_carnet:", error);
+        setErrorMsg(
+          "No se pudo consultar el carnet en este momento. Intenta de nuevo o avisa a la clínica."
+        );
+        setLoading(false);
+        return;
+      }
+
+      if (!rpcData?.patient) {
         setErrorMsg(
           "No se encontró este carnet o el enlace ya no está disponible. Solicita un nuevo código QR en tu clínica."
         );
@@ -100,9 +109,10 @@ export default function PatientCarnetPage() {
     };
   }, [token]);
 
-  const { nextAppointment, pastAppointments, totalPaid, payments } = useMemo(() => {
+  const { nextAppointment, pastAppointments, totalPaid, payments, clinicsList } = useMemo(() => {
     const appointments = Array.isArray(data?.appointments) ? data.appointments : [];
     const paymentList = Array.isArray(data?.payments) ? data.payments : [];
+    const linkedClinics = Array.isArray(data?.clinics) ? data.clinics : [];
     const now = Date.now();
 
     const upcoming = appointments
@@ -124,6 +134,7 @@ export default function PatientCarnetPage() {
       pastAppointments: pastAppts,
       totalPaid: paidSum,
       payments: paymentList,
+      clinicsList: linkedClinics,
     };
   }, [data]);
 
@@ -152,6 +163,15 @@ export default function PatientCarnetPage() {
   }
 
   const { patient, clinic, dentist } = data;
+  const clinicMap = new Map(clinicsList.map((c) => [c.id, c.name]));
+  if (clinic?.id && clinic?.name) clinicMap.set(clinic.id, clinic.name);
+
+  const resolveClinicName = (row) =>
+    row?.clinic_name ||
+    clinicMap.get(row?.clinic_id) ||
+    clinic?.name ||
+    "Clínica";
+
   const clinicWhatsApp = cleanPhoneForWhatsApp(clinic?.whatsapp || clinic?.phone);
   const waText = encodeURIComponent(
     `Hola ${clinic?.name || "clínica"}, soy ${patient.name} (Expediente: ${
@@ -183,6 +203,19 @@ export default function PatientCarnetPage() {
                 <MapPin className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                 <span>{clinic.address}</span>
               </p>
+            )}
+            {clinicsList.length > 1 && (
+              <div className="flex flex-wrap gap-1.5 mt-2.5">
+                {clinicsList.map((c) => (
+                  <span
+                    key={c.id}
+                    className="text-[10px] bg-white/15 text-white px-2 py-0.5 rounded-full"
+                  >
+                    {c.name}
+                    {c.expediente ? ` · Exp. ${c.expediente}` : ""}
+                  </span>
+                ))}
+              </div>
             )}
           </div>
 
@@ -246,16 +279,23 @@ export default function PatientCarnetPage() {
 
         {/* Próxima Cita */}
         <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-4">
-          <div className="flex items-center justify-between mb-2.5">
+          <div className="flex items-center justify-between gap-2 mb-2.5">
             <h2 className="text-sm font-bold text-slate-800 flex items-center gap-2">
               <Calendar className="w-4 h-4 text-teal-600" />
               Próxima cita
             </h2>
-            {nextAppointment?.status && (
-              <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-teal-50 text-teal-700">
-                {nextAppointment.status}
-              </span>
-            )}
+            <div className="flex flex-wrap items-center justify-end gap-1.5">
+              {nextAppointment && (
+                <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200">
+                  {resolveClinicName(nextAppointment)}
+                </span>
+              )}
+              {nextAppointment?.status && (
+                <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-teal-50 text-teal-700">
+                  {nextAppointment.status}
+                </span>
+              )}
+            </div>
           </div>
 
           {nextAppointment ? (
@@ -266,6 +306,9 @@ export default function PatientCarnetPage() {
               <p className="text-xs text-slate-600 mt-1">
                 Motivo:{" "}
                 <span className="font-medium">{nextAppointment.reason || "Consulta dental"}</span>
+              </p>
+              <p className="text-[11px] text-slate-500 mt-1">
+                Sucursal: <span className="font-medium">{resolveClinicName(nextAppointment)}</span>
               </p>
             </div>
           ) : (
@@ -281,20 +324,32 @@ export default function PatientCarnetPage() {
                 Historial de citas ({pastAppointments.length})
               </p>
               <div className="space-y-2 max-h-40 overflow-y-auto pr-1">
-                {pastAppointments.map((appt) => (
-                  <div
-                    key={appt.id}
-                    className="flex items-center justify-between text-xs bg-slate-50 rounded-lg px-3 py-2"
-                  >
-                    <div>
-                      <p className="font-medium text-slate-700">
-                        {formatDateTime(appt.scheduled_at)}
-                      </p>
-                      <p className="text-[11px] text-slate-500">{appt.reason || "Consulta"}</p>
+                {pastAppointments.map((appt) => {
+                  const apptClinic = resolveClinicName(appt);
+                  return (
+                    <div
+                      key={appt.id}
+                      className="flex items-center justify-between gap-2 text-xs bg-slate-50 rounded-lg px-3 py-2"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-medium text-slate-700">
+                          {formatDateTime(appt.scheduled_at)}
+                        </p>
+                        <p className="text-[11px] text-slate-500 truncate">
+                          {appt.reason || "Consulta"}
+                        </p>
+                      </div>
+                      <div className="flex flex-col items-end gap-1 shrink-0">
+                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-600">
+                          {apptClinic}
+                        </span>
+                        <span className="text-[11px] text-slate-500 font-medium">
+                          {appt.status}
+                        </span>
+                      </div>
                     </div>
-                    <span className="text-[11px] text-slate-500 font-medium">{appt.status}</span>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
@@ -319,28 +374,38 @@ export default function PatientCarnetPage() {
             </p>
           ) : (
             <div className="space-y-2">
-              {payments.map((pay) => (
-                <div
-                  key={pay.id}
-                  className="flex items-center justify-between bg-slate-50 border border-slate-100 rounded-xl px-3.5 py-2.5"
-                >
-                  <div className="flex items-start gap-2.5">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                    <div>
-                      <p className="text-xs font-semibold text-slate-800">
-                        {formatDateOnly(pay.paid_at)}
-                        {pay.method ? ` · ${pay.method}` : ""}
-                      </p>
-                      {pay.notes && (
-                        <p className="text-[11px] text-slate-500 mt-0.5">{pay.notes}</p>
-                      )}
+              {payments.map((pay) => {
+                const payClinic = resolveClinicName(pay);
+                return (
+                  <div
+                    key={pay.id}
+                    className="flex items-center justify-between gap-2 bg-slate-50 border border-slate-100 rounded-xl px-3.5 py-2.5"
+                  >
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p className="text-xs font-semibold text-slate-800">
+                            {formatDateOnly(pay.paid_at)}
+                            {pay.method ? ` · ${pay.method}` : ""}
+                          </p>
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-600">
+                            {payClinic}
+                          </span>
+                        </div>
+                        {pay.notes && (
+                          <p className="text-[11px] text-slate-500 mt-0.5 break-words">
+                            {pay.notes}
+                          </p>
+                        )}
+                      </div>
                     </div>
+                    <span className="text-xs font-bold text-slate-900 shrink-0">
+                      {formatMoney(pay.amount)}
+                    </span>
                   </div>
-                  <span className="text-xs font-bold text-slate-900">
-                    {formatMoney(pay.amount)}
-                  </span>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

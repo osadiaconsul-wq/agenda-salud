@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { supabase } from "../lib/supabaseClient";
 import { useClinic } from "../context/ClinicContext";
 import PatientSearchSelect from "../components/PatientSearchSelect";
+import { useSubmitLock } from "../hooks/useSubmitLock";
 
 const EMPTY_FORM = {
   motivo_consulta: "",
@@ -39,42 +40,116 @@ const EMPTY_FORM = {
   plan_tratamiento: "",
 };
 
+function isNegativeText(value) {
+  const clean = (value || "").toString().trim().toLowerCase();
+  return !clean || ["ninguno", "ninguna", "no", "n/a", "sin alergias", "niega"].includes(clean);
+}
+
+function buildPrefillFromPatient(patient) {
+  if (!patient) return EMPTY_FORM;
+
+  const allergyNotes = (patient.allergy_notes || "").trim();
+  const conditionNotes = (patient.condition_notes || "").trim();
+  const medsText = (patient.current_medications || "").trim();
+  const surgeriesText = (patient.surgeries || "").trim();
+  const habitsText = (patient.habits_notes || "").trim();
+  const pregnancyText = (patient.pregnancy_or_lactation || "").trim();
+
+  const condLower = conditionNotes.toLowerCase();
+  const allergyLower = allergyNotes.toLowerCase();
+
+  const hasDiabetes = condLower.includes("diabetes");
+  const hasHipertension =
+    condLower.includes("hipertension") || condLower.includes("hipertensión");
+  const hasCardiopatias =
+    condLower.includes("cardiopatia") || condLower.includes("cardiopatía");
+  const hasEpilepsia = condLower.includes("epilepsia");
+
+  const allergyMedicamentos =
+    allergyLower.includes("medicamento") ||
+    allergyLower.includes("penicilina") ||
+    allergyLower.includes("aines") ||
+    allergyLower.includes("anestesia");
+  const allergyLatex = allergyLower.includes("latex") || allergyLower.includes("látex");
+  const allergyAlimentos =
+    allergyLower.includes("alimento") ||
+    allergyLower.includes("marisco") ||
+    allergyLower.includes("huevo") ||
+    allergyLower.includes("leche");
+
+  const hasAllergies =
+    Boolean(patient.has_allergies) ||
+    !isNegativeText(allergyNotes) ||
+    allergyMedicamentos ||
+    allergyLatex ||
+    allergyAlimentos;
+
+  const hasConditions =
+    Boolean(patient.has_conditions) ||
+    !isNegativeText(conditionNotes) ||
+    hasDiabetes ||
+    hasHipertension ||
+    hasCardiopatias ||
+    hasEpilepsia;
+
+  const hasMeds = !isNegativeText(medsText);
+  const hasSurgeries = !isNegativeText(surgeriesText);
+
+  const padecimientoParts = [];
+  if (!isNegativeText(habitsText)) padecimientoParts.push(`Hábitos: ${habitsText}`);
+  if (!isNegativeText(pregnancyText)) {
+    padecimientoParts.push(`Embarazo/lactancia: ${pregnancyText}`);
+  }
+
+  return {
+    ...EMPTY_FORM,
+    motivo_consulta: (patient.chief_complaint || "").trim(),
+    padecimiento_actual: padecimientoParts.join(" · "),
+    tiene_enfermedades_cronicas: hasConditions ? true : conditionNotes ? false : null,
+    has_diabetes: hasDiabetes,
+    has_hipertension: hasHipertension,
+    has_cardiopatias: hasCardiopatias,
+    has_epilepsia: hasEpilepsia,
+    otras_enfermedades: hasConditions && !isNegativeText(conditionNotes) ? conditionNotes : "",
+    tiene_alergias: hasAllergies ? true : allergyNotes ? false : null,
+    allergy_medicamentos: allergyMedicamentos,
+    allergy_latex: allergyLatex,
+    allergy_alimentos: allergyAlimentos,
+    otras_alergias: hasAllergies && !isNegativeText(allergyNotes) ? allergyNotes : "",
+    tiene_medicacion_actual: hasMeds ? true : medsText ? false : null,
+    medicacion_actual: hasMeds ? medsText : "",
+    tiene_cirugias: hasSurgeries ? true : surgeriesText ? false : null,
+    cirugias_hospitalizaciones: hasSurgeries ? surgeriesText : "",
+  };
+}
+
 const UPPER_TEETH = [
-  "18",
-  "17",
-  "16",
-  "15",
-  "14",
-  "13",
-  "12",
-  "11",
-  "21",
-  "22",
-  "23",
-  "24",
-  "25",
-  "26",
-  "27",
-  "28",
+  "18", "17", "16", "15", "14", "13", "12", "11",
+  "21", "22", "23", "24", "25", "26", "27", "28",
 ];
 
 const LOWER_TEETH = [
-  "48",
-  "47",
-  "46",
-  "45",
-  "44",
-  "43",
-  "42",
-  "41",
-  "31",
-  "32",
-  "33",
-  "34",
-  "35",
-  "36",
-  "37",
-  "38",
+  "48", "47", "46", "45", "44", "43", "42", "41",
+  "31", "32", "33", "34", "35", "36", "37", "38",
+];
+
+const PRIMARY_UPPER_TEETH = ["55", "54", "53", "52", "51", "61", "62", "63", "64", "65"];
+const PRIMARY_LOWER_TEETH = ["85", "84", "83", "82", "81", "71", "72", "73", "74", "75"];
+const ALL_PRIMARY_TEETH = [...PRIMARY_UPPER_TEETH, ...PRIMARY_LOWER_TEETH];
+
+const MOLAR_TEETH = [
+  "18", "17", "16",
+  "26", "27", "28",
+  "48", "47", "46",
+  "36", "37", "38",
+];
+
+const QUICK_NOTE_CHIPS = [
+  "Caries oclusal",
+  "Filtración marginal",
+  "Movilidad",
+  "Corona desajustada",
+  "Sensibilidad",
 ];
 
 const TOOTH_STATUS_CODES = {
@@ -96,8 +171,20 @@ const TOOTH_STATUS_CODES = {
   },
 };
 
+function normalizeToothEntry(raw) {
+  if (raw && typeof raw === "object") {
+    return { code: raw.code || null, note: raw.note || "" };
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    return { code: null, note: raw };
+  }
+  return { code: null, note: "" };
+}
+
 export default function HistoriaClinicaPage() {
   const { activeClinic, myRole, isClinicAdmin, membershipLoading } = useClinic();
+  const { isSubmitting: saving, runLocked: runHistoryLock } = useSubmitLock();
+  const { isSubmitting: savingOdonto, runLocked: runOdontoLock } = useSubmitLock();
 
   const [patients, setPatients] = useState([]);
   const [selectedPatientId, setSelectedPatientId] = useState("");
@@ -107,18 +194,20 @@ export default function HistoriaClinicaPage() {
 
   const [loadingPatients, setLoadingPatients] = useState(true);
   const [loadingHistory, setLoadingHistory] = useState(false);
-  const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
 
   const [odontograma, setOdontograma] = useState({});
   const [odontogramaId, setOdontogramaId] = useState(null);
   const [loadingOdonto, setLoadingOdonto] = useState(false);
-  const [savingOdonto, setSavingOdonto] = useState(false);
   const [odontogramaVisible, setOdontogramaVisible] = useState(false);
-  const [selectedTooth, setSelectedTooth] = useState(null);
-  const [selectedToothNote, setSelectedToothNote] = useState("");
-  const [selectedToothCode, setSelectedToothCode] = useState(null);
+  const [showPrimaryTeeth, setShowPrimaryTeeth] = useState(false);
+
+  // Selección múltiple + modo brocha
+  const [selectedTeeth, setSelectedTeeth] = useState([]);
+  const [interactionMode, setInteractionMode] = useState("select"); // "select" | "brush"
+  const [brushCode, setBrushCode] = useState("R"); // "R" | "E" | "P" | "X" | null (S)
+  const [batchNote, setBatchNote] = useState("");
 
   const canEditHistory = useMemo(() => {
     if (!activeClinic) return false;
@@ -128,6 +217,30 @@ export default function HistoriaClinicaPage() {
   }, [activeClinic, membershipLoading, isClinicAdmin, myRole]);
 
   const canEditOdontograma = canEditHistory;
+
+  const selectedPatient = useMemo(
+    () => patients.find((p) => p.id === selectedPatientId) || null,
+    [patients, selectedPatientId]
+  );
+
+  const prefillNotice = useMemo(() => {
+    if (!selectedPatient || currentHistory) return "";
+    const noHabits = isNegativeText(selectedPatient.habits_notes);
+    const noPreg = isNegativeText(selectedPatient.pregnancy_or_lactation);
+    if (noHabits && noPreg) {
+      return "Sin hábitos ni embarazo/lactancia reportados en Modo paciente (Padecimiento actual listo para completar).";
+    }
+    return "";
+  }, [selectedPatient, currentHistory]);
+
+  const statusCounts = useMemo(() => {
+    const counts = { R: 0, E: 0, P: 0, X: 0 };
+    Object.values(odontograma || {}).forEach((raw) => {
+      const { code } = normalizeToothEntry(raw);
+      if (code && counts[code] !== undefined) counts[code] += 1;
+    });
+    return counts;
+  }, [odontograma]);
 
   useEffect(() => {
     const fetchPatients = async () => {
@@ -139,14 +252,42 @@ export default function HistoriaClinicaPage() {
       setLoadingPatients(true);
       setError("");
       try {
-        const { data, error } = await supabase
-          .from("patients")
-          .select("id, name, expediente")
-          .eq("clinic_id", activeClinic.id)
-          .order("name", { ascending: true });
+        const { data: linksData, error: linksError } = await supabase
+          .from("patient_clinics")
+          .select(
+            `
+            expediente,
+            dentist_id,
+            patient:patients (
+              id,
+              name,
+              expediente,
+              chief_complaint,
+              current_medications,
+              surgeries,
+              pregnancy_or_lactation,
+              habits_notes,
+              has_allergies,
+              allergy_notes,
+              has_conditions,
+              condition_notes
+            )
+          `
+          )
+          .eq("clinic_id", activeClinic.id);
 
-        if (error) throw error;
-        setPatients(data || []);
+        if (linksError) throw linksError;
+
+        const merged = (linksData || [])
+          .filter((row) => row.patient)
+          .map((row) => ({
+            ...row.patient,
+            expediente: row.expediente ?? row.patient.expediente ?? null,
+            dentist_id: row.dentist_id ?? null,
+          }))
+          .sort((a, b) => (a.name || "").localeCompare(b.name || "", "es"));
+
+        setPatients(merged);
       } catch (err) {
         console.error(err);
         setError("No se pudieron cargar los pacientes.");
@@ -173,7 +314,6 @@ export default function HistoriaClinicaPage() {
         const { data, error } = await supabase
           .from("patient_histories")
           .select("*")
-          .eq("clinic_id", activeClinic.id)
           .eq("patient_id", selectedPatientId)
           .maybeSingle();
 
@@ -188,7 +328,7 @@ export default function HistoriaClinicaPage() {
           setMode("view");
         } else {
           setCurrentHistory(null);
-          setForm(EMPTY_FORM);
+          setForm(buildPrefillFromPatient(selectedPatient));
           setMode("new");
         }
       } catch (err) {
@@ -200,13 +340,17 @@ export default function HistoriaClinicaPage() {
     };
 
     fetchHistory();
-  }, [selectedPatientId, activeClinic]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedPatientId, activeClinic?.id]);
 
   useEffect(() => {
     const fetchOdontograma = async () => {
       if (!selectedPatientId || !activeClinic) {
         setOdontograma({});
         setOdontogramaId(null);
+        setShowPrimaryTeeth(false);
+        setSelectedTeeth([]);
+        setBatchNote("");
         return;
       }
       setLoadingOdonto(true);
@@ -214,19 +358,23 @@ export default function HistoriaClinicaPage() {
         const { data, error } = await supabase
           .from("patient_odontograms")
           .select("*")
-          .eq("clinic_id", activeClinic.id)
           .eq("patient_id", selectedPatientId)
           .maybeSingle();
 
         if (error) throw error;
 
         if (data) {
+          const loadedTeeth = data.teeth || {};
           setOdontogramaId(data.id);
-          setOdontograma(data.teeth || {});
+          setOdontograma(loadedTeeth);
+          setShowPrimaryTeeth(ALL_PRIMARY_TEETH.some((code) => Boolean(loadedTeeth[code])));
         } else {
           setOdontogramaId(null);
           setOdontograma({});
+          setShowPrimaryTeeth(false);
         }
+        setSelectedTeeth([]);
+        setBatchNote("");
       } catch (err) {
         console.error(err);
         setError("No se pudo cargar el odontograma.");
@@ -236,7 +384,160 @@ export default function HistoriaClinicaPage() {
     };
 
     fetchOdontograma();
-  }, [selectedPatientId, activeClinic]);
+  }, [selectedPatientId, activeClinic?.id]);
+
+  const syncBatchNoteFromSelection = (teethList, mapObj) => {
+    if (teethList.length === 1) {
+      setBatchNote(normalizeToothEntry(mapObj[teethList[0]]).note);
+    } else if (teethList.length === 0) {
+      setBatchNote("");
+    } else {
+      const notes = teethList.map((t) => normalizeToothEntry(mapObj[t]).note.trim());
+      const allSame = notes.every((n) => n === notes[0]);
+      setBatchNote(allSame ? notes[0] : "");
+    }
+  };
+
+  const handleToothClick = (tooth) => {
+    if (canEditOdontograma && interactionMode === "brush") {
+      setOdontograma((prev) => {
+        const next = { ...prev };
+        const { note } = normalizeToothEntry(next[tooth]);
+        if (!brushCode && !note.trim()) {
+          delete next[tooth];
+        } else {
+          next[tooth] = { code: brushCode, note };
+        }
+        return next;
+      });
+      return;
+    }
+
+    setSelectedTeeth((prev) => {
+      const exists = prev.includes(tooth);
+      const nextSelection = exists ? prev.filter((t) => t !== tooth) : [...prev, tooth];
+      syncBatchNoteFromSelection(nextSelection, odontograma);
+      return nextSelection;
+    });
+  };
+
+  const handleSelectGroup = (teethGroup) => {
+    setInteractionMode("select");
+    const uniqueGroup = Array.from(new Set(teethGroup));
+    setSelectedTeeth((prev) => {
+      const allAlreadySelected = uniqueGroup.every((t) => prev.includes(t));
+      const nextSelection = allAlreadySelected
+        ? prev.filter((t) => !uniqueGroup.includes(t))
+        : Array.from(new Set([...prev, ...uniqueGroup]));
+      syncBatchNoteFromSelection(nextSelection, odontograma);
+      return nextSelection;
+    });
+  };
+
+  const handleApplyCodeToSelected = (code) => {
+    if (!canEditOdontograma || selectedTeeth.length === 0) return;
+    setOdontograma((prev) => {
+      const next = { ...prev };
+      for (const tooth of selectedTeeth) {
+        const { note } = normalizeToothEntry(next[tooth]);
+        if (!code && !note.trim()) {
+          delete next[tooth];
+        } else {
+          next[tooth] = { code, note };
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleChangeBatchNote = (e) => {
+    const note = e.target.value;
+    setBatchNote(note);
+    if (!canEditOdontograma || selectedTeeth.length === 0) return;
+
+    setOdontograma((prev) => {
+      const next = { ...prev };
+      for (const tooth of selectedTeeth) {
+        const { code } = normalizeToothEntry(next[tooth]);
+        if (!note.trim() && !code) {
+          delete next[tooth];
+        } else {
+          next[tooth] = { code, note };
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleAppendQuickNote = (snippet) => {
+    if (!canEditOdontograma || selectedTeeth.length === 0) return;
+    setOdontograma((prev) => {
+      const next = { ...prev };
+      let lastNote = "";
+      for (const tooth of selectedTeeth) {
+        const { code, note } = normalizeToothEntry(next[tooth]);
+        const parts = note
+          .split(";")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (!parts.some((p) => p.toLowerCase() === snippet.toLowerCase())) {
+          parts.push(snippet);
+        }
+        const merged = parts.join("; ");
+        next[tooth] = { code, note: merged };
+        lastNote = merged;
+      }
+      setBatchNote(lastNote);
+      return next;
+    });
+  };
+
+  const handleClearSelection = () => {
+    setSelectedTeeth([]);
+    setBatchNote("");
+  };
+
+  const handleClearOdontograma = () => {
+    if (!canEditOdontograma) return;
+    setOdontograma({});
+    setShowPrimaryTeeth(false);
+    setSelectedTeeth([]);
+    setBatchNote("");
+  };
+
+  const renderToothButton = (tooth) => {
+    const { code, note } = normalizeToothEntry(odontograma[tooth]);
+    const hasIssue = Boolean(code || note.trim());
+    const codeClass =
+      code && TOOTH_STATUS_CODES[code]
+        ? TOOTH_STATUS_CODES[code].className
+        : "bg-amber-100 border-amber-500";
+    const isSelected = selectedTeeth.includes(tooth);
+
+    return (
+      <button
+        key={tooth}
+        type="button"
+        onClick={() => handleToothClick(tooth)}
+        className="flex flex-col items-center gap-0.5"
+      >
+        <div
+          className={`w-7 h-9 rounded-b-[999px] rounded-t-[999px] border text-[10px] flex items-center justify-center ${
+            hasIssue ? codeClass : "bg-white border-slate-300"
+          } ${isSelected ? "ring-2 ring-emerald-600 border-emerald-600" : ""}`}
+        >
+          {code || ""}
+        </div>
+        <span
+          className={`text-[10px] ${
+            isSelected ? "text-emerald-700 font-semibold" : "text-slate-500"
+          }`}
+        >
+          {tooth}
+        </span>
+      </button>
+    );
+  };
 
   const handleChange = (field) => (e) => {
     const value = e.target.type === "checkbox" ? e.target.checked : e.target.value;
@@ -253,47 +554,46 @@ export default function HistoriaClinicaPage() {
   const handleSubmit = async (e) => {
     e.preventDefault();
 
-    if (!activeClinic) {
-      setError("Selecciona primero una clínica.");
-      return;
-    }
-    if (!selectedPatientId) {
-      setError("Selecciona primero un paciente.");
-      return;
-    }
-    if (!canEditHistory) {
-      setError("Tu rol no permite editar la historia clínica.");
-      return;
-    }
+    await runHistoryLock(async () => {
+      if (!activeClinic) {
+        setError("Selecciona primero una clínica.");
+        return;
+      }
+      if (!selectedPatientId) {
+        setError("Selecciona primero un paciente.");
+        return;
+      }
+      if (!canEditHistory) {
+        setError("Tu rol no permite editar la historia clínica.");
+        return;
+      }
 
-    setSaving(true);
-    setError("");
-    setMessage("");
+      setError("");
+      setMessage("");
 
-    try {
-      const payload = {
-        ...form,
-        clinic_id: activeClinic.id,
-        patient_id: selectedPatientId,
-      };
+      try {
+        const payload = {
+          ...form,
+          clinic_id: currentHistory?.clinic_id || activeClinic.id,
+          patient_id: selectedPatientId,
+        };
 
-      const { data, error } = await supabase
-        .from("patient_histories")
-        .upsert(payload, { onConflict: "patient_id" })
-        .select()
-        .maybeSingle();
+        const { data, error } = await supabase
+          .from("patient_histories")
+          .upsert(payload, { onConflict: "patient_id" })
+          .select()
+          .maybeSingle();
 
-      if (error) throw error;
+        if (error) throw error;
 
-      setCurrentHistory(data);
-      setMessage("Historia clínica guardada correctamente.");
-      setMode("view");
-    } catch (err) {
-      console.error(err);
-      setError(err?.message || "Ocurrió un problema al guardar la historia clínica.");
-    } finally {
-      setSaving(false);
-    }
+        setCurrentHistory(data);
+        setMessage("Historia clínica guardada correctamente.");
+        setMode("view");
+      } catch (err) {
+        console.error(err);
+        setError(err?.message || "Ocurrió un problema al guardar la historia clínica.");
+      }
+    });
   };
 
   const handleDeleteHistory = async () => {
@@ -308,134 +608,70 @@ export default function HistoriaClinicaPage() {
     );
     if (!confirmar) return;
 
-    try {
-      setSaving(true);
+    await runHistoryLock(async () => {
       setError("");
       setMessage("");
 
-      const { error } = await supabase
-        .from("patient_histories")
-        .delete()
-        .eq("clinic_id", activeClinic.id)
-        .eq("patient_id", selectedPatientId);
+      try {
+        const { error } = await supabase
+          .from("patient_histories")
+          .delete()
+          .eq("patient_id", selectedPatientId);
 
-      if (error) throw error;
+        if (error) throw error;
 
-      setCurrentHistory(null);
-      setForm(EMPTY_FORM);
-      setMode("new");
-      setMessage("Historia clínica eliminada.");
-    } catch (err) {
-      console.error(err);
-      setError("No se pudo eliminar la historia clínica.");
-    } finally {
-      setSaving(false);
-    }
+        setCurrentHistory(null);
+        setForm(buildPrefillFromPatient(selectedPatient));
+        setMode("new");
+        setMessage("Historia clínica eliminada.");
+      } catch (err) {
+        console.error(err);
+        setError("No se pudo eliminar la historia clínica.");
+      }
+    });
   };
 
   const handleClearHistoryForm = () => {
     setForm(EMPTY_FORM);
   };
 
-  const handleSelectTooth = (tooth) => {
-    const data = odontograma[tooth];
-
-    if (data && typeof data === "object") {
-      setSelectedToothCode(data.code || null);
-      setSelectedToothNote(data.note || "");
-    } else if (typeof data === "string") {
-      setSelectedToothCode(null);
-      setSelectedToothNote(data);
-    } else {
-      setSelectedToothCode(null);
-      setSelectedToothNote("");
-    }
-
-    setSelectedTooth(tooth);
-  };
-
-  const handleChangeToothNote = (e) => {
-    const note = e.target.value;
-    setSelectedToothNote(note);
-    setOdontograma((prev) => {
-      if (!selectedTooth) return prev;
-      const updated = { ...prev };
-      const existing = updated[selectedTooth] || {};
-      const code = existing.code || selectedToothCode || null;
-
-      if (!note.trim() && !code) {
-        delete updated[selectedTooth];
-      } else {
-        updated[selectedTooth] = { code, note };
-      }
-      return updated;
-    });
-  };
-
-  const handleChangeToothCode = (code) => {
-    setSelectedToothCode(code);
-    setOdontograma((prev) => {
-      if (!selectedTooth) return prev;
-      const updated = { ...prev };
-      const existing = updated[selectedTooth] || {};
-      const note =
-        typeof existing === "object" ? existing.note || selectedToothNote : selectedToothNote;
-
-      if (!code && !note.trim()) {
-        delete updated[selectedTooth];
-      } else {
-        updated[selectedTooth] = { code, note };
-      }
-      return updated;
-    });
-  };
-
-  const handleClearOdontograma = () => {
-    if (!canEditOdontograma) return;
-    setOdontograma({});
-    setSelectedTooth(null);
-    setSelectedToothNote("");
-    setSelectedToothCode(null);
-  };
-
   const handleSaveOdontograma = async () => {
-    if (!activeClinic || !selectedPatientId) {
-      setError("Selecciona una clínica y un paciente.");
-      return;
-    }
-    if (!canEditOdontograma) {
-      setError("Tu rol no permite editar el odontograma.");
-      return;
-    }
+    await runOdontoLock(async () => {
+      if (!activeClinic || !selectedPatientId) {
+        setError("Selecciona una clínica y un paciente.");
+        return;
+      }
+      if (!canEditOdontograma) {
+        setError("Tu rol no permite editar el odontograma.");
+        return;
+      }
 
-    setSavingOdonto(true);
-    setError("");
-    setMessage("");
+      setError("");
+      setMessage("");
 
-    try {
-      const payload = {
-        id: odontogramaId || undefined,
-        clinic_id: activeClinic.id,
-        patient_id: selectedPatientId,
-        teeth: odontograma,
-      };
+      try {
+        const payload = {
+          id: odontogramaId || undefined,
+          clinic_id: activeClinic.id,
+          patient_id: selectedPatientId,
+          teeth: odontograma,
+        };
 
-      const { data, error } = await supabase
-        .from("patient_odontograms")
-        .upsert(payload, { onConflict: "patient_id" })
-        .select()
-        .maybeSingle();
+        const { data, error } = await supabase
+          .from("patient_odontograms")
+          .upsert(payload, { onConflict: "patient_id" })
+          .select()
+          .maybeSingle();
 
-      if (error) throw error;
+        if (error) throw error;
 
-      setOdontogramaId(data.id);
-      setMessage("Odontograma guardado correctamente.");
-    } catch (err) {
-      console.error(err);
-      setError("No se pudo guardar el odontograma.");
-    } finally {
-      setSavingOdonto(false);
-    }
+        setOdontogramaId(data.id);
+        setMessage("Odontograma guardado correctamente.");
+      } catch (err) {
+        console.error(err);
+        setError("No se pudo guardar el odontograma.");
+      }
+    });
   };
 
   if (!activeClinic) {
@@ -455,6 +691,9 @@ export default function HistoriaClinicaPage() {
   }
 
   const anyLoading = membershipLoading || loadingPatients || loadingHistory || loadingOdonto;
+  const selectedCodes = Array.from(
+    new Set(selectedTeeth.map((t) => normalizeToothEntry(odontograma[t]).code).filter(Boolean))
+  );
 
   return (
     <div className="p-3 sm:p-6 md:p-8 space-y-4 min-w-0">
@@ -513,7 +752,6 @@ export default function HistoriaClinicaPage() {
         )}
       </div>
 
-      {/* Mensajes */}
       {error && (
         <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 break-words">
           {error}
@@ -530,20 +768,26 @@ export default function HistoriaClinicaPage() {
           {/* Barra de acciones */}
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 bg-white rounded-2xl border border-slate-200 p-4 shadow-sm">
             <div className="text-xs text-slate-600 break-words">
-              {currentHistory
-                ? "Historia clínica registrada para este paciente."
-                : "Este paciente aún no tiene historia clínica."}
+              {currentHistory ? (
+                "Historia clínica registrada para este paciente."
+              ) : (
+                <>
+                  Este paciente aún no tiene historia clínica (se prellenaron los datos reportados en Modo paciente).
+                  {prefillNotice ? <span className="text-slate-400"> · {prefillNotice}</span> : null}
+                </>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
               {!currentHistory && canEditHistory && (
                 <button
                   type="button"
+                  disabled={saving}
                   onClick={() => {
-                    setForm(EMPTY_FORM);
+                    setForm(buildPrefillFromPatient(selectedPatient));
                     setMode("new");
                   }}
-                  className="whitespace-nowrap shrink-0 px-3 py-2 rounded-xl border border-emerald-600 text-xs font-medium text-emerald-700 hover:bg-emerald-50"
+                  className="whitespace-nowrap shrink-0 px-3 py-2 rounded-xl border border-emerald-600 text-xs font-medium text-emerald-700 hover:bg-emerald-50 disabled:opacity-60"
                 >
                   Agregar historia clínica
                 </button>
@@ -553,15 +797,17 @@ export default function HistoriaClinicaPage() {
                 <>
                   <button
                     type="button"
+                    disabled={saving}
                     onClick={() => setMode("edit")}
-                    className="whitespace-nowrap shrink-0 px-3 py-2 rounded-xl border border-slate-300 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    className="whitespace-nowrap shrink-0 px-3 py-2 rounded-xl border border-slate-300 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
                   >
                     Editar
                   </button>
                   <button
                     type="button"
+                    disabled={saving}
                     onClick={handleDeleteHistory}
-                    className="whitespace-nowrap shrink-0 px-3 py-2 rounded-xl border border-red-300 text-xs font-medium text-red-600 hover:bg-red-50"
+                    className="whitespace-nowrap shrink-0 px-3 py-2 rounded-xl border border-red-300 text-xs font-medium text-red-600 hover:bg-red-50 disabled:opacity-60"
                   >
                     Eliminar
                   </button>
@@ -970,11 +1216,12 @@ export default function HistoriaClinicaPage() {
                 {mode === "edit" && (
                   <button
                     type="button"
+                    disabled={saving}
                     onClick={() => {
                       setForm({ ...EMPTY_FORM, ...currentHistory });
                       setMode("view");
                     }}
-                    className="whitespace-nowrap px-4 py-2 rounded-xl border border-slate-300 text-xs text-slate-600 hover:bg-slate-50"
+                    className="whitespace-nowrap px-4 py-2 rounded-xl border border-slate-300 text-xs text-slate-600 hover:bg-slate-50 disabled:opacity-60"
                   >
                     Cancelar
                   </button>
@@ -983,7 +1230,7 @@ export default function HistoriaClinicaPage() {
                 <button
                   type="button"
                   onClick={handleClearHistoryForm}
-                  disabled={!canEditHistory}
+                  disabled={!canEditHistory || saving}
                   className="whitespace-nowrap px-4 py-2 rounded-xl border border-slate-300 text-xs text-slate-600 hover:bg-slate-50 disabled:opacity-60"
                 >
                   Limpiar historial
@@ -1137,135 +1384,225 @@ export default function HistoriaClinicaPage() {
           </div>
 
           {odontogramaVisible && (
-            <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-6 shadow-sm min-w-0">
-              <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-2 mb-3">
-                <h2 className="text-sm font-semibold text-slate-800">Odontograma</h2>
-                <p className="text-[11px] text-slate-500 break-words">
-                  Los dientes coloreados tienen código o nota; los demás se interpretan como sanos.
-                </p>
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-6 shadow-sm min-w-0 space-y-4">
+              <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-800">Odontograma</h2>
+                  <p className="text-[11px] text-slate-500 break-words">
+                    Selecciona uno o varios dientes para editar en lote o activa Brocha para pintar rápido.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <span className="px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200">
+                    R: {statusCounts.R}
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                    E: {statusCounts.E}
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200">
+                    P: {statusCounts.P}
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200">
+                    X: {statusCounts.X}
+                  </span>
+                </div>
               </div>
 
               {!canEditOdontograma && (
-                <div className="mb-3 text-[11px] text-slate-500 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
+                <div className="text-[11px] text-slate-500 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
                   Modo lectura: tu rol no permite modificar el odontograma.
                 </div>
               )}
+
+              {/* Controles de modo, grupos y brocha */}
+              <div className="rounded-xl bg-slate-50/80 border border-slate-200/80 p-3 space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={!canEditOdontograma}
+                      onClick={() => setInteractionMode("select")}
+                      className={`px-3 py-1.5 rounded-lg border font-medium disabled:opacity-60 ${
+                        interactionMode === "select"
+                          ? "bg-slate-900 text-white border-slate-900"
+                          : "bg-white text-slate-700 border-slate-300 hover:bg-slate-50"
+                      }`}
+                    >
+                      Selección múltiple
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!canEditOdontograma}
+                      onClick={() => setInteractionMode("brush")}
+                      className={`px-3 py-1.5 rounded-lg border font-medium disabled:opacity-60 ${
+                        interactionMode === "brush"
+                          ? "bg-emerald-600 text-white border-emerald-600"
+                          : "bg-white text-slate-700 border-slate-300 hover:bg-slate-50"
+                      }`}
+                    >
+                      Brocha rápida
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!canEditOdontograma}
+                      onClick={() => setShowPrimaryTeeth((v) => !v)}
+                      className={`px-3 py-1.5 rounded-lg border font-medium disabled:opacity-60 ${
+                        showPrimaryTeeth
+                          ? "bg-amber-50 text-amber-800 border-amber-300"
+                          : "bg-white text-slate-700 border-slate-300 hover:bg-slate-50"
+                      }`}
+                    >
+                      {showPrimaryTeeth ? "Ocultar dientes infantiles" : "+ Dientes infantiles"}
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => handleSelectGroup(UPPER_TEETH)}
+                      className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+                    >
+                      Arcada sup.
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSelectGroup(LOWER_TEETH)}
+                      className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+                    >
+                      Arcada inf.
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSelectGroup(MOLAR_TEETH)}
+                      className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+                    >
+                      Molares
+                    </button>
+                    {selectedTeeth.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleClearSelection}
+                        className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-500 hover:bg-slate-100"
+                      >
+                        Quitar selección ({selectedTeeth.length})
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {interactionMode === "brush" && canEditOdontograma && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-slate-200/70 text-[11px]">
+                    <span className="text-slate-500">Color de brocha:</span>
+                    {Object.entries(TOOTH_STATUS_CODES).map(([codeKey, cfg]) => (
+                      <button
+                        key={codeKey}
+                        type="button"
+                        onClick={() => setBrushCode(codeKey)}
+                        className={`px-2.5 py-1 rounded-full border ${
+                          brushCode === codeKey
+                            ? `${cfg.className} ring-2 ring-emerald-500`
+                            : "bg-white text-slate-600 border-slate-300"
+                        }`}
+                      >
+                        {codeKey} · {cfg.label}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => setBrushCode(null)}
+                      className={`px-2.5 py-1 rounded-full border ${
+                        brushCode === null
+                          ? "bg-slate-800 text-white border-slate-800 ring-2 ring-emerald-500"
+                          : "bg-white text-slate-600 border-slate-300"
+                      }`}
+                    >
+                      S · Sano
+                    </button>
+                  </div>
+                )}
+              </div>
 
               {loadingOdonto ? (
                 <p className="text-xs text-slate-400">Cargando odontograma…</p>
               ) : (
                 <>
-                  <div className="mb-4">
+                  <div className="mb-3">
                     <p className="text-[11px] text-slate-500 mb-1.5">Arcada superior</p>
                     <div className="flex flex-wrap justify-center gap-1.5 sm:gap-2">
-                      {UPPER_TEETH.map((tooth) => {
-                        const toothData = odontograma[tooth];
-                        const toothObj =
-                          toothData && typeof toothData === "object"
-                            ? toothData
-                            : toothData
-                            ? { code: null, note: String(toothData) }
-                            : null;
-
-                        const hasIssue = !!toothObj;
-                        const code = toothObj?.code || null;
-                        const codeClass =
-                          code && TOOTH_STATUS_CODES[code]
-                            ? TOOTH_STATUS_CODES[code].className
-                            : "bg-amber-100 border-amber-500";
-
-                        const isSelected = selectedTooth === tooth;
-
-                        return (
-                          <button
-                            key={tooth}
-                            type="button"
-                            onClick={() => handleSelectTooth(tooth)}
-                            className="flex flex-col items-center gap-0.5"
-                          >
-                            <div
-                              className={`w-7 h-9 rounded-b-[999px] rounded-t-[999px] border text-[10px] flex items-center justify-center ${
-                                hasIssue ? codeClass : "bg-white border-slate-300"
-                              } ${isSelected ? "ring-2 ring-emerald-500" : ""}`}
-                            >
-                              {code || ""}
-                            </div>
-                            <span className="text-[10px] text-slate-500">{tooth}</span>
-                          </button>
-                        );
-                      })}
+                      {UPPER_TEETH.map((tooth) => renderToothButton(tooth))}
                     </div>
                   </div>
 
-                  <div className="mb-3">
+                  <div>
                     <p className="text-[11px] text-slate-500 mb-1.5">Arcada inferior</p>
                     <div className="flex flex-wrap justify-center gap-1.5 sm:gap-2">
-                      {LOWER_TEETH.map((tooth) => {
-                        const toothData = odontograma[tooth];
-                        const toothObj =
-                          toothData && typeof toothData === "object"
-                            ? toothData
-                            : toothData
-                            ? { code: null, note: String(toothData) }
-                            : null;
-
-                        const hasIssue = !!toothObj;
-                        const code = toothObj?.code || null;
-                        const codeClass =
-                          code && TOOTH_STATUS_CODES[code]
-                            ? TOOTH_STATUS_CODES[code].className
-                            : "bg-amber-100 border-amber-500";
-
-                        const isSelected = selectedTooth === tooth;
-
-                        return (
-                          <button
-                            key={tooth}
-                            type="button"
-                            onClick={() => handleSelectTooth(tooth)}
-                            className="flex flex-col items-center gap-0.5"
-                          >
-                            <div
-                              className={`w-7 h-9 rounded-b-[999px] rounded-t-[999px] border text-[10px] flex items-center justify-center ${
-                                hasIssue ? codeClass : "bg-white border-slate-300"
-                              } ${isSelected ? "ring-2 ring-emerald-500" : ""}`}
-                            >
-                              {code || ""}
-                            </div>
-                            <span className="text-[10px] text-slate-500">{tooth}</span>
-                          </button>
-                        );
-                      })}
+                      {LOWER_TEETH.map((tooth) => renderToothButton(tooth))}
                     </div>
                   </div>
 
-                  {selectedTooth && (
-                    <div className="mt-3 border-t border-slate-200 pt-3 space-y-3">
-                      <p className="text-xs font-medium text-slate-600 mb-1">
-                        Diente {selectedTooth} — nota / diagnóstico
-                      </p>
+                  {showPrimaryTeeth && (
+                    <div className="mt-4 pt-4 border-t border-dashed border-slate-200 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-[11px] font-medium text-amber-800">
+                          Dentición temporal (infantil)
+                        </p>
+                        <div className="flex gap-1.5 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => handleSelectGroup(PRIMARY_UPPER_TEETH)}
+                            className="px-2 py-0.5 rounded border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                          >
+                            Infantil sup.
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleSelectGroup(PRIMARY_LOWER_TEETH)}
+                            className="px-2 py-0.5 rounded border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                          >
+                            Infantil inf.
+                          </button>
+                        </div>
+                      </div>
 
-                      <textarea
-                        rows={2}
-                        className="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500 disabled:opacity-60"
-                        placeholder="Ejemplo: Caries oclusal, restauración, movilidad, etc."
-                        value={selectedToothNote}
-                        onChange={handleChangeToothNote}
-                        disabled={!canEditOdontograma}
-                      />
+                      <div>
+                        <p className="text-[11px] text-slate-500 mb-1.5">Arcada superior temporal</p>
+                        <div className="flex flex-wrap justify-center gap-1.5 sm:gap-2">
+                          {PRIMARY_UPPER_TEETH.map((tooth) => renderToothButton(tooth))}
+                        </div>
+                      </div>
+
+                      <div>
+                        <p className="text-[11px] text-slate-500 mb-1.5">Arcada inferior temporal</p>
+                        <div className="flex flex-wrap justify-center gap-1.5 sm:gap-2">
+                          {PRIMARY_LOWER_TEETH.map((tooth) => renderToothButton(tooth))}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {selectedTeeth.length > 0 && (
+                    <div className="mt-3 border-t border-slate-200 pt-3 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-xs font-medium text-slate-700">
+                          {selectedTeeth.length === 1
+                            ? `Diente ${selectedTeeth[0]} — nota / diagnóstico`
+                            : `${selectedTeeth.length} dientes seleccionados (${selectedTeeth.join(", ")})`}
+                        </p>
+                      </div>
 
                       <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                        <span className="text-slate-500">Código rápido:</span>
+                        <span className="text-slate-500">Aplicar código:</span>
 
                         {Object.entries(TOOTH_STATUS_CODES).map(([codeKey, cfg]) => (
                           <button
                             key={codeKey}
                             type="button"
-                            onClick={() => handleChangeToothCode(codeKey)}
+                            onClick={() => handleApplyCodeToSelected(codeKey)}
                             disabled={!canEditOdontograma}
                             className={`whitespace-nowrap px-2.5 py-1 rounded-full border text-xs disabled:opacity-60 ${
-                              selectedToothCode === codeKey
-                                ? cfg.className + " border-transparent"
+                              selectedCodes.length === 1 && selectedCodes[0] === codeKey
+                                ? `${cfg.className} border-transparent`
                                 : "border-slate-300 bg-white text-slate-600 hover:bg-slate-50"
                             }`}
                           >
@@ -1275,10 +1612,10 @@ export default function HistoriaClinicaPage() {
 
                         <button
                           type="button"
-                          onClick={() => handleChangeToothCode(null)}
+                          onClick={() => handleApplyCodeToSelected(null)}
                           disabled={!canEditOdontograma}
                           className={`whitespace-nowrap px-2.5 py-1 rounded-full border text-xs disabled:opacity-60 ${
-                            !selectedToothCode
+                            selectedCodes.length === 0
                               ? "bg-slate-800 text-white border-slate-800"
                               : "border-slate-300 bg-white text-slate-600 hover:bg-slate-50"
                           }`}
@@ -1286,6 +1623,34 @@ export default function HistoriaClinicaPage() {
                           S (sano)
                         </button>
                       </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                        <span className="text-slate-500">Notas rápidas:</span>
+                        {QUICK_NOTE_CHIPS.map((chip) => (
+                          <button
+                            key={chip}
+                            type="button"
+                            disabled={!canEditOdontograma}
+                            onClick={() => handleAppendQuickNote(chip)}
+                            className="px-2.5 py-1 rounded-full border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 disabled:opacity-60"
+                          >
+                            + {chip}
+                          </button>
+                        ))}
+                      </div>
+
+                      <textarea
+                        rows={2}
+                        className="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500 disabled:opacity-60"
+                        placeholder={
+                          selectedTeeth.length > 1
+                            ? "Escribe una nota para aplicar a todos los dientes seleccionados…"
+                            : "Ejemplo: Caries oclusal, restauración, movilidad, etc."
+                        }
+                        value={batchNote}
+                        onChange={handleChangeBatchNote}
+                        disabled={!canEditOdontograma}
+                      />
                     </div>
                   )}
 
@@ -1293,7 +1658,7 @@ export default function HistoriaClinicaPage() {
                     <button
                       type="button"
                       onClick={handleClearOdontograma}
-                      disabled={!canEditOdontograma}
+                      disabled={!canEditOdontograma || savingOdonto}
                       className="whitespace-nowrap px-4 py-2 rounded-xl border border-slate-300 text-xs text-slate-600 hover:bg-slate-50 disabled:opacity-60"
                     >
                       Limpiar odontograma

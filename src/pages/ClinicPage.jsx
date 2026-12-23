@@ -88,6 +88,7 @@ export default function ClinicPage() {
   const canManageDentists = !!activeClinic && !membershipLoading && !!isClinicAdmin;
 
   const [error, setError] = useState("");
+  const [leavingClinicId, setLeavingClinicId] = useState(null);
 
   // --------- ESTADO LOCAL SOLO PARA DENTISTS ---------
   const [dentists, setDentists] = useState([]);
@@ -165,7 +166,7 @@ export default function ClinicPage() {
   }, [fetchDentists]);
 
   // =====================================================
-  //   2) CRUD CLÍNICA
+  //   2) CRUD CLÍNICA + SALIR DE CLÍNICA INVITADA
   // =====================================================
 
   const openCreateClinicModal = () => {
@@ -320,25 +321,105 @@ export default function ClinicPage() {
       return;
     }
 
-    const confirmar = window.confirm("¿Eliminar esta clínica? Esta acción no se puede deshacer.");
+    const confirmar = window.confirm(
+      "¿Eliminar esta clínica? Se borrarán también sus archivos adjuntos y esta acción no se puede deshacer."
+    );
     if (!confirmar) return;
 
     try {
-      const { error: deleteError } = await supabase.from("clinics").delete().eq("id", clinic.id);
+      setError("");
+
+      // 1) Obtener todas las rutas de archivos de la clínica
+      const { data: clinicFiles, error: filesError } = await supabase
+        .from("patient_files")
+        .select("storage_path")
+        .eq("clinic_id", clinic.id);
+
+      if (filesError) throw filesError;
+
+      // 2) Borrar archivos en Storage (en lotes de 100 por seguridad)
+      const paths = (clinicFiles || []).map((f) => f.storage_path).filter(Boolean);
+      for (let i = 0; i < paths.length; i += 100) {
+        const batch = paths.slice(i, i + 100);
+        const { error: storageError } = await supabase.storage
+          .from("patient-files")
+          .remove(batch);
+
+        if (storageError) throw storageError;
+      }
+
+      // 3) Borrar la clínica
+      const { error: deleteError } = await supabase
+        .from("clinics")
+        .delete()
+        .eq("id", clinic.id);
 
       if (deleteError) throw deleteError;
 
       await reloadClinics();
 
-      if (activeClinic && activeClinic.id === clinic.id) {
+      if (activeClinic?.id === clinic.id) {
         setActiveClinic(null);
       }
 
-      alert("Clínica eliminada correctamente.");
+      alert("Clínica y sus archivos eliminados correctamente.");
     } catch (err) {
       console.error("Error al eliminar clínica:", err);
       setError(err?.message || "No se pudo eliminar la clínica.");
       alert("Error al eliminar la clínica: " + (err?.message || "revisa la consola del navegador."));
+    }
+  };
+
+  const handleLeaveClinic = async (clinic) => {
+    if (!user?.id || !clinic?.id) return;
+    if (clinic.user_id === user.id) {
+      alert("Eres el propietario de esta clínica. Si ya no la usarás, puedes eliminarla.");
+      return;
+    }
+
+    const confirmar = window.confirm(
+      `¿Seguro que quieres salir de "${clinic.name || "esta clínica"}"? Perderás el acceso hasta que te vuelvan a invitar.`
+    );
+    if (!confirmar) return;
+
+    try {
+      setLeavingClinicId(clinic.id);
+      setError("");
+
+      const { data: deletedRows, error: leaveError } = await supabase
+        .from("clinic_memberships")
+        .delete()
+        .eq("clinic_id", clinic.id)
+        .eq("user_id", user.id)
+        .select();
+
+      if (leaveError) throw leaveError;
+
+      if (!deletedRows || deletedRows.length === 0) {
+        throw new Error(
+          "No se eliminó ninguna membresía. Verifica la política DELETE en clinic_memberships."
+        );
+      }
+
+      await reloadClinics();
+
+      if (activeClinic?.id === clinic.id) {
+        setActiveClinic(null);
+      }
+
+      alert("Saliste de la clínica correctamente.");
+    } catch (err) {
+      console.error("Error al salir de la clínica:", err);
+      setError(
+        err?.message ||
+          "No se pudo salir de la clínica. Revisa las políticas RLS de clinic_memberships."
+      );
+      alert(
+        "No se pudo salir de la clínica: " +
+          (err?.message || "verifica que tengas permiso para eliminar tu propia membresía.")
+      );
+    } finally {
+      setLeavingClinicId(null);
     }
   };
 
@@ -553,8 +634,9 @@ export default function ClinicPage() {
             {clinics.map((clinic) => {
               const scheduleSummary = renderScheduleSummary(clinic.schedule);
               const isActive = activeClinic?.id === clinic.id;
+              const isOwner = clinic.user_id === user?.id;
               const canManageThisClinic =
-                clinic.user_id === user?.id || (isActive && !membershipLoading && isClinicAdmin);
+                isOwner || (isActive && !membershipLoading && isClinicAdmin);
 
               return (
                 <li
@@ -568,6 +650,8 @@ export default function ClinicPage() {
                       </p>
 
                       {isActive && <Badge>Clínica activa</Badge>}
+
+                      {!isOwner && <Badge color="slate">Invitado</Badge>}
 
                       {clinic.email && (
                         <span className="inline-flex items-center max-w-full rounded-full px-2.5 py-0.5 text-xs font-medium ring-1 ring-inset bg-slate-50 text-slate-700 ring-slate-200 break-all">
@@ -625,6 +709,17 @@ export default function ClinicPage() {
                           Eliminar
                         </button>
                       </>
+                    )}
+
+                    {!isOwner && (
+                      <button
+                        type="button"
+                        disabled={leavingClinicId === clinic.id}
+                        onClick={() => handleLeaveClinic(clinic)}
+                        className="whitespace-nowrap shrink-0 px-3 py-2 rounded-xl text-xs font-medium border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 disabled:opacity-60 text-center"
+                      >
+                        {leavingClinicId === clinic.id ? "Saliendo..." : "Salir de la clínica"}
+                      </button>
                     )}
                   </div>
                 </li>

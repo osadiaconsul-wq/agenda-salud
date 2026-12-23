@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { supabase } from "../lib/supabaseClient";
 import { useClinic } from "../context/ClinicContext";
 import PatientSearchSelect from "../components/PatientSearchSelect";
+import { useSubmitLock } from "../hooks/useSubmitLock";
 
 function normalizeText(str) {
   return (str || "")
@@ -183,7 +184,6 @@ function DayCalendar({
 
   return (
     <div className="p-3 sm:p-4 min-w-0">
-      {/* Navegación */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-4">
         <div className="flex flex-wrap items-center gap-2">
           <button
@@ -211,7 +211,6 @@ function DayCalendar({
         <div className="text-sm font-semibold text-slate-700 capitalize">{dayLabel}</div>
       </div>
 
-      {/* Grid */}
       <div className="border-t border-slate-200">
         {hours.map((hour) => {
           const slotAppointments = dayAppointments.filter((a) => a.dateObj.getHours() === hour);
@@ -263,9 +262,18 @@ function DayCalendar({
                                 })}{" "}
                                 · {appt.reason || "Sin motivo"}
                               </div>
-                              {appt.dentistName && (
-                                <div className="text-[10px] text-slate-400 break-words">{appt.dentistName}</div>
-                              )}
+                              <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                                {appt.clinicName && (
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                                    {appt.clinicName}
+                                  </span>
+                                )}
+                                {appt.dentistName && (
+                                  <span className="text-[10px] text-slate-400 break-words">
+                                    {appt.dentistName}
+                                  </span>
+                                )}
+                              </div>
                             </div>
 
                             <div className="flex flex-wrap sm:flex-col items-start sm:items-end gap-1.5">
@@ -332,7 +340,6 @@ function WeekCalendar({ date, appointments, onPrev, onNext, onToday, isLoading, 
 
   return (
     <div className="p-3 sm:p-4 min-w-0">
-      {/* Navegación */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-4">
         <div className="flex flex-wrap items-center gap-2">
           <button
@@ -360,7 +367,6 @@ function WeekCalendar({ date, appointments, onPrev, onNext, onToday, isLoading, 
         <div className="text-sm font-semibold text-slate-700">{weekLabel}</div>
       </div>
 
-      {/* Grid */}
       <div className="grid grid-cols-1 md:grid-cols-7 gap-3 border-t border-slate-200 pt-3">
         {days.map((day) => {
           const dayAppts = apptsWithDate
@@ -406,7 +412,12 @@ function WeekCalendar({ date, appointments, onPrev, onNext, onToday, isLoading, 
                         {appt.dateObj.toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit" })} ·{" "}
                         {appt.reason || "Sin motivo"}
                       </div>
-                      {appt.dentistName && <div className="text-[10px] text-slate-400 break-words">{appt.dentistName}</div>}
+                      {appt.clinicName && (
+                        <div className="text-[10px] text-slate-500 break-words">{appt.clinicName}</div>
+                      )}
+                      {appt.dentistName && (
+                        <div className="text-[10px] text-slate-400 break-words">{appt.dentistName}</div>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -425,6 +436,7 @@ function WeekCalendar({ date, appointments, onPrev, onNext, onToday, isLoading, 
 
 export default function AgendaPage() {
   const { activeClinic, myRole, isClinicOwner, isClinicAdmin, membershipLoading } = useClinic();
+  const { isSubmitting: isSavingAppointment, runLocked: runAppointmentLock } = useSubmitLock();
 
   const canWriteAppointments = useMemo(() => {
     return !!activeClinic && (isClinicOwner || isClinicAdmin || ["dentist", "receptionist"].includes(myRole));
@@ -437,6 +449,7 @@ export default function AgendaPage() {
   const [appointments, setAppointments] = useState([]);
   const [patients, setPatients] = useState([]);
   const [dentists, setDentists] = useState([]);
+  const [clinicNameById, setClinicNameById] = useState({});
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState("");
 
@@ -480,6 +493,7 @@ export default function AgendaPage() {
       setPatients([]);
       setDentists([]);
       setAppointments([]);
+      setClinicNameById({});
       setIsLoading(false);
       return;
     }
@@ -497,16 +511,41 @@ export default function AgendaPage() {
         setPatients([]);
         setDentists([]);
         setAppointments([]);
+        setClinicNameById({});
         setIsLoading(false);
         return;
       }
 
-      const { data: patientsData, error: patientsError } = await supabase
-        .from("patients")
-        .select("id, name, expediente, phone, has_allergies, has_conditions, clinic_id")
-        .eq("clinic_id", activeClinic.id)
-        .order("name", { ascending: true });
-      if (patientsError) throw patientsError;
+      const { data: linksData, error: linksError } = await supabase
+        .from("patient_clinics")
+        .select(
+          `
+          expediente,
+          dentist_id,
+          patient:patients (
+            id,
+            name,
+            expediente,
+            phone,
+            has_allergies,
+            has_conditions,
+            clinic_id
+          )
+        `
+        )
+        .eq("clinic_id", activeClinic.id);
+      if (linksError) throw linksError;
+
+      const mergedPatients = (linksData || [])
+        .filter((row) => row.patient)
+        .map((row) => ({
+          ...row.patient,
+          expediente: row.expediente ?? row.patient.expediente ?? "",
+          clinic_id: activeClinic.id,
+        }))
+        .sort((a, b) => (a.name || "").localeCompare(b.name || "", "es"));
+
+      const linkedPatientIds = mergedPatients.map((p) => p.id);
 
       const { data: dentistsData, error: dentistsError } = await supabase
         .from("dentists")
@@ -515,14 +554,36 @@ export default function AgendaPage() {
         .order("full_name", { ascending: true });
       if (dentistsError) throw dentistsError;
 
-      const { data: apptData, error: apptError } = await supabase
-        .from("appointments")
-        .select("id, patient_id, scheduled_at, reason, status, whatsapp_reminded_at, dentist_id, clinic_id")
-        .eq("clinic_id", activeClinic.id)
-        .order("scheduled_at", { ascending: true });
+      const { data: apptData, error: apptError } =
+        linkedPatientIds.length > 0
+          ? await supabase
+              .from("appointments")
+              .select(
+                "id, patient_id, scheduled_at, reason, status, whatsapp_reminded_at, dentist_id, clinic_id"
+              )
+              .in("patient_id", linkedPatientIds)
+              .order("scheduled_at", { ascending: true })
+          : { data: [], error: null };
       if (apptError) throw apptError;
 
-      setPatients(patientsData || []);
+      const clinicIds = Array.from(
+        new Set(
+          [activeClinic.id, ...(apptData || []).map((a) => a.clinic_id)].filter(Boolean)
+        )
+      );
+      if (clinicIds.length > 0) {
+        const { data: clinicsData } = await supabase
+          .from("clinics")
+          .select("id, name")
+          .in("id", clinicIds);
+        const map = {};
+        (clinicsData || []).forEach((c) => {
+          map[c.id] = c.name;
+        });
+        setClinicNameById(map);
+      }
+
+      setPatients(mergedPatients);
       setDentists(dentistsData || []);
       setAppointments(apptData || []);
     } catch (err) {
@@ -577,50 +638,57 @@ export default function AgendaPage() {
     setIsModalOpen(true);
   };
 
-  const closeModal = () => setIsModalOpen(false);
+  const closeModal = () => {
+    if (isSavingAppointment) return;
+    setIsModalOpen(false);
+  };
 
   const handleSubmitAppointment = async (e) => {
     e.preventDefault();
 
-    if (!activeClinic) return alert("Selecciona una clínica antes de guardar la cita.");
-    if (!canWriteAppointments) return alert("No tienes permiso para crear/editar citas.");
+    await runAppointmentLock(async () => {
+      if (!activeClinic) return alert("Selecciona una clínica antes de guardar la cita.");
+      if (!canWriteAppointments) return alert("No tienes permiso para crear/editar citas.");
+      if (!formPatientId || !formDateTime) return alert("Selecciona un paciente y una fecha/hora.");
 
-    if (!formPatientId || !formDateTime) return alert("Selecciona un paciente y una fecha/hora.");
+      const scheduledAtISO = fromDateTimeLocalToISO(formDateTime);
+      if (!scheduledAtISO) return alert("Fecha/hora inválida.");
 
-    const scheduledAtISO = fromDateTimeLocalToISO(formDateTime);
-    if (!scheduledAtISO) return alert("Fecha/hora inválida.");
+      const basePayload = {
+        patient_id: formPatientId,
+        scheduled_at: scheduledAtISO,
+        reason: formReason || null,
+        dentist_id: formDentistId || null,
+        clinic_id: activeClinic.id,
+      };
 
-    const basePayload = {
-      patient_id: formPatientId,
-      scheduled_at: scheduledAtISO,
-      reason: formReason || null,
-      dentist_id: formDentistId || null,
-      clinic_id: activeClinic.id,
-    };
+      try {
+        setError("");
 
-    try {
-      setError("");
+        if (mode === "create") {
+          const payload = { ...basePayload, status: "Programada" };
+          const { error } = await supabase.from("appointments").insert([payload]);
+          if (error) throw error;
+        } else if (mode === "edit" && editingAppt) {
+          const { error } = await supabase
+            .from("appointments")
+            .update(basePayload)
+            .eq("id", editingAppt.id);
+          if (error) throw error;
+        }
 
-      if (mode === "create") {
-        const payload = { ...basePayload, status: "Programada" };
-        const { error } = await supabase.from("appointments").insert([payload]);
-        if (error) throw error;
-      } else if (mode === "edit" && editingAppt) {
-        const { error } = await supabase.from("appointments").update(basePayload).eq("id", editingAppt.id);
-        if (error) throw error;
+        setIsModalOpen(false);
+        await fetchAll();
+      } catch (err) {
+        console.error(err);
+        const msg =
+          err?.code === "42501" || /permission|denied|forbidden|rls/i.test(err?.message || "")
+            ? "No tienes permiso para guardar citas en esta clínica."
+            : err?.message || "Error al guardar la cita.";
+        alert(msg);
+        setError(msg);
       }
-
-      await fetchAll();
-      closeModal();
-    } catch (err) {
-      console.error(err);
-      const msg =
-        err?.code === "42501" || /permission|denied|forbidden|rls/i.test(err?.message || "")
-          ? "No tienes permiso para guardar citas en esta clínica."
-          : err?.message || "Error al guardar la cita.";
-      alert(msg);
-      setError(msg);
-    }
+    });
   };
 
   const handleStatusChange = async (appointmentId, newStatus) => {
@@ -630,7 +698,11 @@ export default function AgendaPage() {
       setUpdatingId(appointmentId);
       setError("");
 
-      const { data, error } = await supabase.from("appointments").update({ status: newStatus }).eq("id", appointmentId).select("id");
+      const { data, error } = await supabase
+        .from("appointments")
+        .update({ status: newStatus })
+        .eq("id", appointmentId)
+        .select("id");
 
       if (error) {
         const msg =
@@ -750,10 +822,11 @@ export default function AgendaPage() {
         phone: patient?.phone || "",
         hasAllergies: !!patient?.has_allergies,
         hasConditions: !!patient?.has_conditions,
+        clinicName: appt.clinic_id ? clinicNameById[appt.clinic_id] || null : null,
         dentistName: dentist?.full_name || null,
       };
     });
-  }, [appointments, patients, dentists]);
+  }, [appointments, patients, dentists, clinicNameById]);
 
   const filteredAppointments = useMemo(() => {
     const term = normalizeText(filterPatientQuery.trim());
@@ -780,7 +853,6 @@ export default function AgendaPage() {
 
   return (
     <div className="p-3 sm:p-6 md:p-8 min-w-0">
-      {/* Encabezado */}
       <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 mb-6">
         <div className="min-w-0">
           <h1 className="text-2xl sm:text-3xl font-semibold text-slate-900 mb-1">Agenda</h1>
@@ -867,7 +939,6 @@ export default function AgendaPage() {
             </div>
           )}
 
-          {/* Filtros */}
           <div className="bg-white rounded-2xl border border-slate-200 p-3.5 sm:p-4 mb-4 flex flex-col gap-3">
             <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-end gap-3">
               <button
@@ -959,7 +1030,6 @@ export default function AgendaPage() {
             </div>
           </div>
 
-          {/* Contenido */}
           <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden min-w-0">
             {error && (
               <div className="px-4 py-3 bg-red-50 text-red-700 text-sm border-b border-red-100 break-words">
@@ -967,7 +1037,6 @@ export default function AgendaPage() {
               </div>
             )}
 
-            {/* LISTA (Tarjetas limpias en móvil y filas en escritorio) */}
             {viewMode === "list" && (
               <>
                 {filteredAppointments.length === 0 && !isLoading ? (
@@ -1004,6 +1073,12 @@ export default function AgendaPage() {
                                 <span className="whitespace-nowrap text-xs px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">
                                   {formatDateTime(appt.scheduled_at)}
                                 </span>
+
+                                {appt.clinicName && (
+                                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200 break-words">
+                                    {appt.clinicName}
+                                  </span>
+                                )}
 
                                 {appt.dentistName && (
                                   <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-100 break-words">
@@ -1089,7 +1164,6 @@ export default function AgendaPage() {
               </>
             )}
 
-            {/* DÍA */}
             {viewMode === "day" && (
               <DayCalendar
                 date={calendarDate}
@@ -1104,7 +1178,6 @@ export default function AgendaPage() {
               />
             )}
 
-            {/* SEMANA */}
             {viewMode === "week" && (
               <WeekCalendar
                 date={calendarDate}
@@ -1119,7 +1192,6 @@ export default function AgendaPage() {
             )}
           </div>
 
-          {/* Modal */}
           {isModalOpen && (
             <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/30 backdrop-blur-sm p-3 sm:p-4">
               <div className="bg-white rounded-2xl shadow-xl w-full max-w-lg p-5 sm:p-6 max-h-[90vh] overflow-y-auto">
@@ -1133,7 +1205,7 @@ export default function AgendaPage() {
                     <div className="flex justify-end pt-4">
                       <button
                         type="button"
-                        onClick={() => setIsModalOpen(false)}
+                        onClick={closeModal}
                         className="px-4 py-2 text-sm rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50"
                       >
                         Cerrar
@@ -1193,13 +1265,22 @@ export default function AgendaPage() {
                     <div className="flex justify-end gap-3 pt-2">
                       <button
                         type="button"
-                        onClick={() => setIsModalOpen(false)}
-                        className="px-4 py-2 text-sm rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50"
+                        disabled={isSavingAppointment}
+                        onClick={closeModal}
+                        className="px-4 py-2 text-sm rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 disabled:opacity-50"
                       >
                         Cancelar
                       </button>
-                      <button type="submit" className="px-4 py-2 text-sm rounded-lg bg-emerald-500 text-white font-medium hover:bg-emerald-600">
-                        {mode === "create" ? "Guardar cita" : "Guardar cambios"}
+                      <button
+                        type="submit"
+                        disabled={isSavingAppointment}
+                        className="px-4 py-2 text-sm rounded-lg bg-emerald-500 text-white font-medium hover:bg-emerald-600 disabled:opacity-50"
+                      >
+                        {isSavingAppointment
+                          ? "Guardando..."
+                          : mode === "create"
+                          ? "Guardar cita"
+                          : "Guardar cambios"}
                       </button>
                     </div>
                   </form>

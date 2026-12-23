@@ -7,6 +7,7 @@ import ConsentModal from "../components/ConsentModal";
 import { CONSENT_TEMPLATES } from "../constants/consentTemplates";
 import { generateConsentPdf } from "../utils/generateConsentPdf";
 import { useClinic } from "../context/ClinicContext";
+import { useSubmitLock } from "../hooks/useSubmitLock";
 
 const CARNET_BASE_URL = "https://agenda-salud-one.vercel.app";
 
@@ -77,7 +78,13 @@ export default function PatientDetailPage() {
     canDeletePatientFiles,
   } = useClinic();
 
+  const { isSubmitting: savingNote, runLocked: runNoteLock } = useSubmitLock();
+  const { isSubmitting: uploadingFile, runLocked: runFileLock } = useSubmitLock();
+  const { isSubmitting: deletingPatient, runLocked: runDeleteLock } = useSubmitLock();
+  const { isSubmitting: busyAction, runLocked: runActionLock } = useSubmitLock();
+
   const [patient, setPatient] = useState(null);
+  const [clinicNameById, setClinicNameById] = useState({});
   const [appointments, setAppointments] = useState([]);
   const [payments, setPayments] = useState([]);
   const [consents, setConsents] = useState([]);
@@ -89,22 +96,32 @@ export default function PatientDetailPage() {
   const [clinicalNotes, setClinicalNotes] = useState([]);
   const [loadingNotes, setLoadingNotes] = useState(false);
   const [newNote, setNewNote] = useState("");
-  const [savingNote, setSavingNote] = useState(false);
 
   const [files, setFiles] = useState([]);
   const [filesLoading, setFilesLoading] = useState(false);
   const [fileError, setFileError] = useState("");
-  const [uploadingFile, setUploadingFile] = useState(false);
 
-  const [deletingPatient, setDeletingPatient] = useState(false);
-
-  // Estado para el modal del Carnet QR
   const [isQrOpen, setIsQrOpen] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
 
   const guardNoPerm = (msg = "No tienes permisos para realizar esta acción.") => {
     alert(msg);
     return false;
+  };
+
+  const refreshConsents = async () => {
+    if (!patient?.id) return;
+    const { data, error } = await supabase
+      .from("patient_consents")
+      .select(
+        "id, procedure_type, signed_at, created_at, content, dentist_id, signature_data, clinic_id"
+      )
+      .eq("patient_id", patient.id)
+      .order("created_at", { ascending: false });
+
+    if (!error && data) {
+      setConsents(data);
+    }
   };
 
   const ensureCarnetToken = async (targetPatient) => {
@@ -177,28 +194,34 @@ export default function PatientDetailPage() {
     );
     if (!confirmar) return;
 
-    try {
-      const { error } = await supabase
-        .from("patient_consents")
-        .delete()
-        .eq("id", consentId);
+    await runActionLock(async () => {
+      try {
+        const { error } = await supabase
+          .from("patient_consents")
+          .delete()
+          .eq("id", consentId);
 
-      if (error) {
-        console.error("Error eliminando consentimiento:", error);
-        alert("No se pudo eliminar el consentimiento.");
-        return;
+        if (error) {
+          console.error("Error eliminando consentimiento:", error);
+          alert("No se pudo eliminar el consentimiento.");
+          return;
+        }
+
+        setConsents((prev) => prev.filter((c) => c.id !== consentId));
+      } catch (err) {
+        console.error("Error eliminando consentimiento:", err);
+        alert("Ocurrió un error al eliminar el consentimiento.");
       }
-
-      setConsents((prev) => prev.filter((c) => c.id !== consentId));
-    } catch (err) {
-      console.error("Error eliminando consentimiento:", err);
-      alert("Ocurrió un error al eliminar el consentimiento.");
-    }
+    });
   };
 
   const handleViewConsent = async (consent) => {
     if (!patient) return;
-    await generateConsentPdf(consent, patient, activeClinic || null);
+    const consentClinic =
+      (consent?.clinic_id && clinicNameById[consent.clinic_id]
+        ? { id: consent.clinic_id, name: clinicNameById[consent.clinic_id] }
+        : null) || activeClinic || null;
+    await generateConsentPdf(consent, patient, consentClinic);
   };
 
   const handleAddClinicalNote = async () => {
@@ -206,32 +229,30 @@ export default function PatientDetailPage() {
     if (!activeClinic || !patient) return;
     if (!newNote.trim()) return;
 
-    try {
-      setSavingNote(true);
+    await runNoteLock(async () => {
+      try {
+        const payload = {
+          clinic_id: activeClinic.id,
+          patient_id: patient.id,
+          dentist_id: patient.dentist_id || null,
+          note: newNote.trim(),
+        };
 
-      const payload = {
-        clinic_id: activeClinic.id,
-        patient_id: patient.id,
-        dentist_id: patient.dentist_id || null,
-        note: newNote.trim(),
-      };
+        const { data, error } = await supabase
+          .from("clinical_notes")
+          .insert([payload])
+          .select()
+          .maybeSingle();
 
-      const { data, error } = await supabase
-        .from("clinical_notes")
-        .insert([payload])
-        .select()
-        .maybeSingle();
+        if (error) throw error;
 
-      if (error) throw error;
-
-      setClinicalNotes((prev) => (data ? [data, ...prev] : prev));
-      setNewNote("");
-    } catch (err) {
-      console.error("Error guardando nota clínica:", err);
-      alert("No se pudo guardar la nota clínica.");
-    } finally {
-      setSavingNote(false);
-    }
+        setClinicalNotes((prev) => (data ? [data, ...prev] : prev));
+        setNewNote("");
+      } catch (err) {
+        console.error("Error guardando nota clínica:", err);
+        alert("No se pudo guardar la nota clínica.");
+      }
+    });
   };
 
   const handleDeleteClinicalNote = async (noteId) => {
@@ -242,19 +263,21 @@ export default function PatientDetailPage() {
     );
     if (!confirmar) return;
 
-    try {
-      const { error } = await supabase
-        .from("clinical_notes")
-        .delete()
-        .eq("id", noteId);
+    await runActionLock(async () => {
+      try {
+        const { error } = await supabase
+          .from("clinical_notes")
+          .delete()
+          .eq("id", noteId);
 
-      if (error) throw error;
+        if (error) throw error;
 
-      setClinicalNotes((prev) => prev.filter((n) => n.id !== noteId));
-    } catch (err) {
-      console.error("Error eliminando nota clínica:", err);
-      alert("No se pudo eliminar la nota clínica.");
-    }
+        setClinicalNotes((prev) => prev.filter((n) => n.id !== noteId));
+      } catch (err) {
+        console.error("Error eliminando nota clínica:", err);
+        alert("No se pudo eliminar la nota clínica.");
+      }
+    });
   };
 
   const handleUploadFile = async (event) => {
@@ -289,57 +312,57 @@ export default function PatientDetailPage() {
       );
     }
 
-    setUploadingFile(true);
     setFileError("");
 
-    try {
-      const uploaded = [];
+    await runFileLock(async () => {
+      try {
+        const uploaded = [];
 
-      for (const file of filesToUpload) {
-        const path = `${activeClinic.id}/${patient.id}/${Date.now()}-${file.name}`;
+        for (const file of filesToUpload) {
+          const path = `${activeClinic.id}/${patient.id}/${Date.now()}-${file.name}`;
 
-        const { error: uploadError } = await supabase.storage
-          .from("patient-files")
-          .upload(path, file);
+          const { error: uploadError } = await supabase.storage
+            .from("patient-files")
+            .upload(path, file);
 
-        if (uploadError) {
-          console.error("Error de Storage:", uploadError);
-          throw uploadError;
+          if (uploadError) {
+            console.error("Error de Storage:", uploadError);
+            throw uploadError;
+          }
+
+          const { data, error: insertError } = await supabase
+            .from("patient_files")
+            .insert({
+              clinic_id: activeClinic.id,
+              patient_id: patient.id,
+              file_name: file.name,
+              file_type: file.type,
+              file_size: file.size,
+              storage_path: path,
+            })
+            .select()
+            .maybeSingle();
+
+          if (insertError) {
+            console.error("Error insertando en patient_files:", insertError);
+            throw insertError;
+          }
+
+          if (data) uploaded.push(data);
         }
 
-        const { data, error: insertError } = await supabase
-          .from("patient_files")
-          .insert({
-            clinic_id: activeClinic.id,
-            patient_id: patient.id,
-            file_name: file.name,
-            file_type: file.type,
-            file_size: file.size,
-            storage_path: path,
-          })
-          .select()
-          .maybeSingle();
-
-        if (insertError) {
-          console.error("Error insertando en patient_files:", insertError);
-          throw insertError;
-        }
-
-        if (data) uploaded.push(data);
+        setFiles((prev) => [...uploaded, ...prev]);
+      } catch (err) {
+        console.error("Error al subir archivo(s):", err);
+        const msg =
+          err?.message ||
+          "No se pudo subir el archivo. Revisa la consola para más detalles.";
+        setFileError(msg);
+        alert(msg);
+      } finally {
+        event.target.value = "";
       }
-
-      setFiles((prev) => [...uploaded, ...prev]);
-    } catch (err) {
-      console.error("Error al subir archivo(s):", err);
-      const msg =
-        err?.message ||
-        "No se pudo subir el archivo. Revisa la consola para más detalles.";
-      setFileError(msg);
-      alert(msg);
-    } finally {
-      setUploadingFile(false);
-      event.target.value = "";
-    }
+    });
   };
 
   const handleDownloadFile = async (file) => {
@@ -362,60 +385,60 @@ export default function PatientDetailPage() {
     if (!patient || !activeClinic) return;
 
     const confirmar = window.confirm(
-      `¿Eliminar al paciente "${patient.name}" y TODO su historial (citas, pagos, consentimientos, notas y archivos adjuntos)? Esta acción no se puede deshacer.`
+      `¿Eliminar al paciente "${patient.name}" de esta clínica? Esta acción no se puede deshacer.`
     );
     if (!confirmar) return;
 
-    try {
-      setDeletingPatient(true);
+    await runDeleteLock(async () => {
+      try {
+        const { error: linkError } = await supabase
+          .from("patient_clinics")
+          .delete()
+          .eq("patient_id", patient.id)
+          .eq("clinic_id", activeClinic.id);
 
-      const { data: patientFiles, error: filesError } = await supabase
-        .from("patient_files")
-        .select("id, storage_path")
-        .eq("patient_id", patient.id)
-        .eq("clinic_id", activeClinic.id);
-
-      if (filesError) {
-        console.error("Error obteniendo archivos del paciente:", filesError);
-        throw new Error(
-          "No se pudieron obtener los archivos adjuntos del paciente."
-        );
-      }
-
-      if (patientFiles && patientFiles.length > 0) {
-        const paths = patientFiles.map((f) => f.storage_path);
-
-        const { error: storageError } = await supabase.storage
-          .from("patient-files")
-          .remove(paths);
-
-        if (storageError) {
-          console.error("Error borrando archivos en Storage:", storageError);
-          throw new Error(
-            "No se pudieron borrar los archivos adjuntos del paciente en el almacenamiento."
-          );
+        if (linkError) {
+          console.error("Error quitando vínculo en patient_clinics:", linkError);
+          throw new Error("No se pudo desvincular el paciente de la clínica.");
         }
+
+        const { data: remainingLinks, error: remainingError } = await supabase
+          .from("patient_clinics")
+          .select("id")
+          .eq("patient_id", patient.id)
+          .limit(1);
+
+        if (!remainingError && (!remainingLinks || remainingLinks.length === 0)) {
+          const { data: patientFiles, error: filesError } = await supabase
+            .from("patient_files")
+            .select("id, storage_path")
+            .eq("patient_id", patient.id);
+
+          if (!filesError && patientFiles && patientFiles.length > 0) {
+            const paths = patientFiles.map((f) => f.storage_path).filter(Boolean);
+            if (paths.length > 0) {
+              await supabase.storage.from("patient-files").remove(paths);
+            }
+          }
+
+          const { error: patientError } = await supabase
+            .from("patients")
+            .delete()
+            .eq("id", patient.id);
+
+          if (patientError) {
+            console.error("Error borrando paciente:", patientError);
+            throw new Error("No se pudo borrar el paciente.");
+          }
+        }
+
+        alert("Paciente desvinculado de esta clínica correctamente.");
+        navigate("/pacientes");
+      } catch (err) {
+        console.error("Error en la eliminación del paciente:", err);
+        alert(err.message || "Ocurrió un error al borrar el paciente.");
       }
-
-      const { error: patientError } = await supabase
-        .from("patients")
-        .delete()
-        .eq("id", patient.id)
-        .eq("clinic_id", activeClinic.id);
-
-      if (patientError) {
-        console.error("Error borrando paciente:", patientError);
-        throw new Error("No se pudo borrar el paciente.");
-      }
-
-      alert("Paciente y todo su historial fueron eliminados correctamente.");
-      navigate("/pacientes");
-    } catch (err) {
-      console.error("Error en la eliminación completa del paciente:", err);
-      alert(err.message || "Ocurrió un error al borrar el paciente.");
-    } finally {
-      setDeletingPatient(false);
-    }
+    });
   };
 
   const handleDeleteFile = async (file) => {
@@ -426,25 +449,27 @@ export default function PatientDetailPage() {
     );
     if (!confirmar) return;
 
-    try {
-      const { error: storageError } = await supabase.storage
-        .from("patient-files")
-        .remove([file.storage_path]);
+    await runActionLock(async () => {
+      try {
+        const { error: storageError } = await supabase.storage
+          .from("patient-files")
+          .remove([file.storage_path]);
 
-      if (storageError) throw storageError;
+        if (storageError) throw storageError;
 
-      const { error: dbError } = await supabase
-        .from("patient_files")
-        .delete()
-        .eq("id", file.id);
+        const { error: dbError } = await supabase
+          .from("patient_files")
+          .delete()
+          .eq("id", file.id);
 
-      if (dbError) throw dbError;
+        if (dbError) throw dbError;
 
-      setFiles((prev) => prev.filter((f) => f.id !== file.id));
-    } catch (err) {
-      console.error("Error al eliminar archivo:", err);
-      alert("No se pudo eliminar el archivo.");
-    }
+        setFiles((prev) => prev.filter((f) => f.id !== file.id));
+      } catch (err) {
+        console.error("Error al eliminar archivo:", err);
+        alert("No se pudo eliminar el archivo.");
+      }
+    });
   };
 
   useEffect(() => {
@@ -455,6 +480,7 @@ export default function PatientDetailPage() {
 
         if (!activeClinic) {
           setPatient(null);
+          setClinicNameById({});
           setAppointments([]);
           setPayments([]);
           setConsents([]);
@@ -463,6 +489,19 @@ export default function PatientDetailPage() {
           setErrorMsg(
             "Selecciona una clínica activa en el módulo Clínica para ver esta ficha."
           );
+          return;
+        }
+
+        const { data: linkData, error: linkError } = await supabase
+          .from("patient_clinics")
+          .select("expediente, dentist_id")
+          .eq("patient_id", id)
+          .eq("clinic_id", activeClinic.id)
+          .maybeSingle();
+
+        if (linkError) {
+          console.error("Error verificando vínculo en patient_clinics:", linkError);
+          setErrorMsg("No se pudo verificar la pertenencia del paciente a la clínica.");
           return;
         }
 
@@ -485,11 +524,18 @@ export default function PatientDetailPage() {
             dentist_id,
             clinic_id,
             carnet_token,
-            created_at
+            created_at,
+            address,
+            chief_complaint,
+            current_medications,
+            surgeries,
+            pregnancy_or_lactation,
+            habits_notes,
+            emergency_contact_name,
+            emergency_contact_phone
           `
           )
           .eq("id", id)
-          .eq("clinic_id", activeClinic.id)
           .maybeSingle();
 
         if (patientError) {
@@ -498,19 +544,25 @@ export default function PatientDetailPage() {
           return;
         }
 
-        if (!patientData) {
+        const belongsToActiveClinic =
+          Boolean(linkData) || patientData?.clinic_id === activeClinic.id;
+
+        if (!patientData || !belongsToActiveClinic) {
           setErrorMsg("El paciente no pertenece a la clínica activa.");
           setPatient(null);
           return;
         }
 
+        const effectiveDentistId = linkData?.dentist_id ?? patientData.dentist_id ?? null;
+        const effectiveExpediente = linkData?.expediente ?? patientData.expediente ?? null;
+
         let dentistName = null;
         let dentistCedula = null;
-        if (patientData.dentist_id) {
+        if (effectiveDentistId) {
           const { data: dentist, error: dentistError } = await supabase
             .from("dentists")
             .select("full_name, cedula")
-            .eq("id", patientData.dentist_id)
+            .eq("id", effectiveDentistId)
             .maybeSingle();
 
           if (!dentistError && dentist) {
@@ -519,15 +571,14 @@ export default function PatientDetailPage() {
           }
         }
 
-        const normalizedBirthday = patientData.birthdate || null;
-        const normalizedAllergyNotes = patientData.allergy_notes || "";
-        const normalizedConditionNotes = patientData.condition_notes || "";
-
         setPatient({
           ...patientData,
-          birthday: normalizedBirthday,
-          allergyNotes: normalizedAllergyNotes,
-          conditionNotes: normalizedConditionNotes,
+          clinic_id: activeClinic.id,
+          expediente: effectiveExpediente,
+          dentist_id: effectiveDentistId,
+          birthday: patientData.birthdate || null,
+          allergyNotes: patientData.allergy_notes || "",
+          conditionNotes: patientData.condition_notes || "",
           dentistName,
           dentistCedula,
           tags: (patientData.tags || "")
@@ -537,61 +588,60 @@ export default function PatientDetailPage() {
             .filter(Boolean),
         });
 
-        const { data: apptsData, error: apptsError } = await supabase
-          .from("appointments")
-          .select("id, scheduled_at, reason, status, clinic_id")
-          .eq("patient_id", id)
-          .eq("clinic_id", activeClinic.id)
-          .order("scheduled_at", { ascending: false });
+        const [
+          { data: apptsData, error: apptsError },
+          { data: paysData, error: paysError },
+          { data: consentsData, error: consentsError },
+          { data: notesData, error: notesError },
+          { data: filesData, error: filesError },
+        ] = await Promise.all([
+          supabase
+            .from("appointments")
+            .select("id, scheduled_at, reason, status, clinic_id")
+            .eq("patient_id", id)
+            .order("scheduled_at", { ascending: false }),
+          supabase
+            .from("payments")
+            .select("id, amount, method, paid_at, notes, clinic_id")
+            .eq("patient_id", id)
+            .order("paid_at", { ascending: false }),
+          supabase
+            .from("patient_consents")
+            .select(
+              "id, procedure_type, signed_at, created_at, content, dentist_id, signature_data, clinic_id"
+            )
+            .eq("patient_id", id)
+            .order("created_at", { ascending: false }),
+          supabase
+            .from("clinical_notes")
+            .select("id, note, created_at, clinic_id, patient_id")
+            .eq("patient_id", id)
+            .order("created_at", { ascending: false }),
+          supabase
+            .from("patient_files")
+            .select(
+              "id, file_name, file_type, file_size, storage_path, created_at, clinic_id, patient_id"
+            )
+            .eq("patient_id", id)
+            .order("created_at", { ascending: false }),
+        ]);
 
         if (apptsError) console.error("Error cargando citas:", apptsError);
         else setAppointments(apptsData || []);
 
-        const { data: paysData, error: paysError } = await supabase
-          .from("payments")
-          .select("id, amount, method, paid_at, notes, clinic_id")
-          .eq("patient_id", id)
-          .eq("clinic_id", activeClinic.id)
-          .order("paid_at", { ascending: false });
-
         if (paysError) console.error("Error cargando pagos:", paysError);
         else setPayments(paysData || []);
-
-        const { data: consentsData, error: consentsError } = await supabase
-          .from("patient_consents")
-          .select(
-            "id, procedure_type, signed_at, created_at, content, dentist_id, signature_data, clinic_id"
-          )
-          .eq("patient_id", id)
-          .eq("clinic_id", activeClinic.id)
-          .order("created_at", { ascending: false });
 
         if (consentsError) console.error("Error cargando consentimientos:", consentsError);
         else setConsents(consentsData || []);
 
         setLoadingNotes(true);
-        const { data: notesData, error: notesError } = await supabase
-          .from("clinical_notes")
-          .select("id, note, created_at, clinic_id, patient_id")
-          .eq("patient_id", id)
-          .eq("clinic_id", activeClinic.id)
-          .order("created_at", { ascending: false });
-
         if (notesError) console.error("Error cargando notas clínicas:", notesError);
         else setClinicalNotes(notesData || []);
         setLoadingNotes(false);
 
         setFilesLoading(true);
         setFileError("");
-        const { data: filesData, error: filesError } = await supabase
-          .from("patient_files")
-          .select(
-            "id, file_name, file_type, file_size, storage_path, created_at, clinic_id, patient_id"
-          )
-          .eq("patient_id", id)
-          .eq("clinic_id", activeClinic.id)
-          .order("created_at", { ascending: false });
-
         if (filesError) {
           console.error("Error cargando archivos:", filesError);
           setFileError("No se pudieron cargar los archivos adjuntos.");
@@ -599,6 +649,32 @@ export default function PatientDetailPage() {
           setFiles(filesData || []);
         }
         setFilesLoading(false);
+
+        const clinicIds = Array.from(
+          new Set(
+            [
+              activeClinic.id,
+              ...(apptsData || []).map((r) => r.clinic_id),
+              ...(paysData || []).map((r) => r.clinic_id),
+              ...(consentsData || []).map((r) => r.clinic_id),
+              ...(notesData || []).map((r) => r.clinic_id),
+              ...(filesData || []).map((r) => r.clinic_id),
+            ].filter(Boolean)
+          )
+        );
+
+        if (clinicIds.length > 0) {
+          const { data: clinicsData } = await supabase
+            .from("clinics")
+            .select("id, name")
+            .in("id", clinicIds);
+
+          const map = {};
+          (clinicsData || []).forEach((c) => {
+            map[c.id] = c.name;
+          });
+          setClinicNameById(map);
+        }
       } catch (e) {
         console.error("Error inesperado:", e);
         setErrorMsg("No se pudo cargar la información del paciente.");
@@ -615,10 +691,7 @@ export default function PatientDetailPage() {
   if (loading) {
     return (
       <div className="p-4 sm:p-6 md:p-8 min-w-0">
-        <button
-          className="text-sm text-emerald-600 mb-4"
-          onClick={() => navigate(-1)}
-        >
+        <button className="text-sm text-emerald-600 mb-4" onClick={() => navigate(-1)}>
           ← Volver a pacientes
         </button>
         <p className="text-slate-500 text-sm">Cargando paciente...</p>
@@ -629,10 +702,7 @@ export default function PatientDetailPage() {
   if (errorMsg || !patient) {
     return (
       <div className="p-4 sm:p-6 md:p-8 min-w-0">
-        <button
-          className="text-sm text-emerald-600 mb-4"
-          onClick={() => navigate(-1)}
-        >
+        <button className="text-sm text-emerald-600 mb-4" onClick={() => navigate(-1)}>
           ← Volver a pacientes
         </button>
         <div className="bg-red-50 border border-red-100 text-red-700 px-4 py-3 rounded-xl text-sm break-words">
@@ -645,16 +715,21 @@ export default function PatientDetailPage() {
   const age = calculateAge(patient.birthday);
   const hasAlerts = patient.has_allergies || patient.has_conditions;
   const birthDateParsed = parseDateOnly(patient.birthday);
+  const showRoleHint = myRole === "staff" || myRole === "receptionist";
 
-  const showRoleHint =
-    myRole === "staff" || myRole === "receptionist";
+  const renderClinicBadge = (clinicId) => {
+    const label = clinicId ? clinicNameById[clinicId] || "Sucursal" : null;
+    if (!label) return null;
+    return (
+      <span className="whitespace-nowrap text-[10px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200">
+        {label}
+      </span>
+    );
+  };
 
   return (
     <div className="p-3 sm:p-6 md:p-8 max-w-6xl mx-auto min-w-0">
-      <button
-        className="text-sm text-emerald-600 mb-4"
-        onClick={() => navigate(-1)}
-      >
+      <button className="text-sm text-emerald-600 mb-4" onClick={() => navigate(-1)}>
         ← Volver a pacientes
       </button>
 
@@ -670,7 +745,7 @@ export default function PatientDetailPage() {
             {patient.name}
           </h1>
           <p className="text-sm text-slate-500 break-words">
-            Historial clínico y financiero del paciente.
+            Historial clínico y financiero unificado del paciente.
           </p>
 
           {activeClinic && (
@@ -702,8 +777,7 @@ export default function PatientDetailPage() {
           {patient.phone && <div>Tel: {patient.phone}</div>}
           {patient.dentistName && (
             <div className="break-words">
-              Odontólogo responsable:{" "}
-              <span className="font-medium">{patient.dentistName}</span>
+              Odontólogo responsable: <span className="font-medium">{patient.dentistName}</span>
             </div>
           )}
           {patient.dentistCedula && <div>Cédula profesional: {patient.dentistCedula}</div>}
@@ -744,36 +818,25 @@ export default function PatientDetailPage() {
       {/* Tarjetas principales */}
       <div className="grid md:grid-cols-3 gap-4 mb-6">
         <div className="md:col-span-2 bg-white rounded-2xl border border-slate-200 shadow-sm p-4 sm:p-5 min-w-0">
-          <h2 className="text-sm font-semibold text-slate-700 mb-3">
-            Información general
-          </h2>
+          <h2 className="text-sm font-semibold text-slate-700 mb-3">Información general</h2>
 
           <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
             <div className="min-w-0">
               <dt className="text-xs uppercase tracking-wide text-slate-400">Nombre</dt>
               <dd className="text-slate-800 break-words">{patient.name}</dd>
             </div>
-
             <div className="min-w-0">
               <dt className="text-xs uppercase tracking-wide text-slate-400">Teléfono</dt>
               <dd className="text-slate-800 break-words">{patient.phone || "—"}</dd>
             </div>
-
             <div className="min-w-0">
               <dt className="text-xs uppercase tracking-wide text-slate-400">Sexo</dt>
               <dd className="text-slate-800">
-                {patient.sex === "M"
-                  ? "Masculino"
-                  : patient.sex === "F"
-                  ? "Femenino"
-                  : "No registrado"}
+                {patient.sex === "M" ? "Masculino" : patient.sex === "F" ? "Femenino" : "No registrado"}
               </dd>
             </div>
-
             <div className="min-w-0">
-              <dt className="text-xs uppercase tracking-wide text-slate-400">
-                Fecha de nacimiento
-              </dt>
+              <dt className="text-xs uppercase tracking-wide text-slate-400">Fecha de nacimiento</dt>
               <dd className="text-slate-800">
                 {birthDateParsed
                   ? birthDateParsed.toLocaleDateString("es-MX", {
@@ -784,37 +847,38 @@ export default function PatientDetailPage() {
                   : "No registrado"}
               </dd>
             </div>
-
             <div className="min-w-0">
               <dt className="text-xs uppercase tracking-wide text-slate-400">Edad</dt>
               <dd className="text-slate-800">{age !== null ? `${age} años` : "—"}</dd>
             </div>
-
             <div className="min-w-0">
-              <dt className="text-xs uppercase tracking-wide text-slate-400">
-                Núm. de expediente
-              </dt>
+              <dt className="text-xs uppercase tracking-wide text-slate-400">Núm. de expediente</dt>
               <dd className="text-slate-800 break-words">{patient.expediente || "No asignado"}</dd>
             </div>
-
             <div className="min-w-0">
-              <dt className="text-xs uppercase tracking-wide text-slate-400">
-                Odontólogo responsable
-              </dt>
+              <dt className="text-xs uppercase tracking-wide text-slate-400">Odontólogo responsable</dt>
               <dd className="text-slate-800 break-words">{patient.dentistName || "No asignado"}</dd>
             </div>
-
             <div className="min-w-0">
-              <dt className="text-xs uppercase tracking-wide text-slate-400">
-                Cédula profesional
-              </dt>
+              <dt className="text-xs uppercase tracking-wide text-slate-400">Cédula profesional</dt>
               <dd className="text-slate-800 break-words">{patient.dentistCedula || "No registrada"}</dd>
             </div>
-
             <div className="sm:col-span-2 min-w-0">
-              <dt className="text-xs uppercase tracking-wide text-slate-400 mb-1">
-                Etiquetas
-              </dt>
+              <dt className="text-xs uppercase tracking-wide text-slate-400">Domicilio</dt>
+              <dd className="text-slate-800 break-words">{patient.address || "No registrado"}</dd>
+            </div>
+            <div className="sm:col-span-2 min-w-0">
+              <dt className="text-xs uppercase tracking-wide text-slate-400">Contacto de emergencia</dt>
+              <dd className="text-slate-800 break-words">
+                {patient.emergency_contact_name
+                  ? `${patient.emergency_contact_name}${
+                      patient.emergency_contact_phone ? ` · ${patient.emergency_contact_phone}` : ""
+                    }`
+                  : "No registrado"}
+              </dd>
+            </div>
+            <div className="sm:col-span-2 min-w-0">
+              <dt className="text-xs uppercase tracking-wide text-slate-400 mb-1">Etiquetas</dt>
               <dd>
                 {patient.tags && patient.tags.length > 0 ? (
                   <div className="flex flex-wrap gap-1.5">
@@ -837,7 +901,6 @@ export default function PatientDetailPage() {
 
         <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 sm:p-5 min-w-0">
           <h2 className="text-sm font-semibold text-slate-700 mb-3">Notas clínicas</h2>
-
           <div className="space-y-3 text-sm text-slate-700">
             {patient.has_allergies && (
               <div className="border border-amber-200 bg-amber-50 text-amber-900 rounded-xl px-3 py-2 text-xs flex gap-2">
@@ -848,7 +911,6 @@ export default function PatientDetailPage() {
                 </div>
               </div>
             )}
-
             {patient.has_conditions && (
               <div className="border border-amber-200 bg-amber-50 text-amber-900 rounded-xl px-3 py-2 text-xs flex gap-2">
                 <span className="shrink-0">⚠</span>
@@ -858,16 +920,12 @@ export default function PatientDetailPage() {
                 </div>
               </div>
             )}
-
             {patient.notes && (
               <div className="min-w-0">
-                <div className="text-xs uppercase tracking-wide text-slate-400 mb-1">
-                  Observaciones
-                </div>
+                <div className="text-xs uppercase tracking-wide text-slate-400 mb-1">Observaciones</div>
                 <p className="text-slate-700 whitespace-pre-line break-words">{patient.notes}</p>
               </div>
             )}
-
             {!patient.notes && !patient.has_allergies && !patient.has_conditions && (
               <p className="text-xs text-slate-400">Sin notas clínicas registradas.</p>
             )}
@@ -875,7 +933,7 @@ export default function PatientDetailPage() {
         </div>
       </div>
 
-      {/* Secciones de historial */}
+      {/* Secciones de historial unificado */}
       <div className="grid md:grid-cols-2 gap-4">
         {/* Historial de citas */}
         <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 sm:p-5 min-w-0">
@@ -885,11 +943,8 @@ export default function PatientDetailPage() {
               Ir a agenda
             </Link>
           </div>
-
           {appointments.length === 0 ? (
-            <p className="text-xs text-slate-400">
-              Aún no hay citas registradas para este paciente.
-            </p>
+            <p className="text-xs text-slate-400">Aún no hay citas registradas para este paciente.</p>
           ) : (
             <div className="space-y-2.5 text-sm max-h-72 overflow-y-auto pr-1">
               {appointments.map((appt) => (
@@ -901,19 +956,10 @@ export default function PatientDetailPage() {
                     <div className="font-medium text-slate-800 break-words">
                       {appt.reason || "Cita sin descripción"}
                     </div>
-                    <div className="text-xs text-slate-500">
-                      {formatDateTime(appt.scheduled_at)}
-                    </div>
+                    <div className="text-xs text-slate-500">{formatDateTime(appt.scheduled_at)}</div>
                   </div>
-
                   <div className="flex flex-wrap sm:flex-col items-start sm:items-end gap-1 shrink-0">
-                    {hasAlerts && (
-                      <span className="whitespace-nowrap text-[10px] px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 inline-flex items-center gap-1">
-                        <span>⚠</span>
-                        <span>Alergias / enfermedades</span>
-                      </span>
-                    )}
-
+                    {renderClinicBadge(appt.clinic_id)}
                     <span
                       className={`whitespace-nowrap text-xs px-2 py-0.5 rounded-full ${
                         appt.status === "Atendida"
@@ -940,11 +986,8 @@ export default function PatientDetailPage() {
               Ir a módulo de pagos
             </Link>
           </div>
-
           {payments.length === 0 ? (
-            <p className="text-xs text-slate-400">
-              Aún no hay pagos registrados para este paciente.
-            </p>
+            <p className="text-xs text-slate-400">Aún no hay pagos registrados para este paciente.</p>
           ) : (
             <div className="space-y-2.5 text-sm max-h-72 overflow-y-auto pr-1">
               {payments.map((pay) => (
@@ -953,8 +996,11 @@ export default function PatientDetailPage() {
                   className="border border-slate-200 rounded-xl p-3 flex items-center justify-between gap-2 min-w-0"
                 >
                   <div className="min-w-0">
-                    <div className="font-semibold text-slate-800">
-                      ${Number(pay.amount).toFixed(2)} MXN
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-slate-800">
+                        ${Number(pay.amount).toFixed(2)} MXN
+                      </span>
+                      {renderClinicBadge(pay.clinic_id)}
                     </div>
                     <div className="text-xs text-slate-500 break-words">
                       {pay.method} · {pay.paid_at ? formatDateTime(pay.paid_at) : "Sin fecha"}
@@ -970,10 +1016,7 @@ export default function PatientDetailPage() {
         {/* Consentimientos informados */}
         <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 sm:p-5 min-w-0">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 mb-3">
-            <h2 className="text-sm font-semibold text-slate-700">
-              Consentimientos informados
-            </h2>
-
+            <h2 className="text-sm font-semibold text-slate-700">Consentimientos informados</h2>
             <div className="flex flex-wrap items-center gap-2">
               <select
                 className="text-xs border border-slate-200 rounded-lg px-2.5 py-1.5 text-slate-600 bg-white max-w-full"
@@ -986,7 +1029,6 @@ export default function PatientDetailPage() {
                   </option>
                 ))}
               </select>
-
               {canWriteConsents && (
                 <button
                   type="button"
@@ -999,16 +1041,8 @@ export default function PatientDetailPage() {
             </div>
           </div>
 
-          {!canWriteConsents && (
-            <p className="text-[11px] text-slate-400 mb-2">
-              No tienes permisos para generar o eliminar consentimientos.
-            </p>
-          )}
-
           {consents.length === 0 ? (
-            <p className="text-xs text-slate-400">
-              Aún no hay consentimientos registrados para este paciente.
-            </p>
+            <p className="text-xs text-slate-400">Aún no hay consentimientos registrados para este paciente.</p>
           ) : (
             <div className="space-y-2.5 text-xs max-h-72 overflow-y-auto pr-1">
               {consents.map((c) => (
@@ -1017,8 +1051,11 @@ export default function PatientDetailPage() {
                   className="border border-slate-200 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 min-w-0"
                 >
                   <div className="min-w-0">
-                    <div className="font-medium text-slate-800 break-words">
-                      {CONSENT_TEMPLATES[c.procedure_type]?.label || c.procedure_type}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-medium text-slate-800 break-words">
+                        {CONSENT_TEMPLATES[c.procedure_type]?.label || c.procedure_type}
+                      </span>
+                      {renderClinicBadge(c.clinic_id)}
                     </div>
                     <div className="text-[11px] text-slate-500">
                       Firmado:{" "}
@@ -1033,7 +1070,6 @@ export default function PatientDetailPage() {
                         : "Sin fecha"}
                     </div>
                   </div>
-
                   <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
@@ -1042,12 +1078,12 @@ export default function PatientDetailPage() {
                     >
                       Visualizar
                     </button>
-
                     {canWriteConsents && (
                       <button
                         type="button"
+                        disabled={busyAction}
                         onClick={() => handleDeleteConsent(c.id)}
-                        className="whitespace-nowrap text-xs px-3 py-1.5 rounded-xl border border-rose-200 text-rose-700 hover:bg-rose-50"
+                        className="whitespace-nowrap text-xs px-3 py-1.5 rounded-xl border border-rose-200 text-rose-700 hover:bg-rose-50 disabled:opacity-60"
                       >
                         Eliminar
                       </button>
@@ -1063,16 +1099,8 @@ export default function PatientDetailPage() {
         <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 sm:p-5 min-w-0">
           <div className="flex items-center justify-between mb-3">
             <h2 className="text-sm font-semibold text-slate-700">Notas de evolución</h2>
-            {loadingNotes && (
-              <span className="text-[11px] text-slate-400">Cargando notas…</span>
-            )}
+            {loadingNotes && <span className="text-[11px] text-slate-400">Cargando notas…</span>}
           </div>
-
-          {!canWriteClinicalNotes && (
-            <p className="text-[11px] text-slate-400 mb-2">
-              No tienes permisos para agregar o eliminar notas de evolución.
-            </p>
-          )}
 
           {canWriteClinicalNotes && (
             <div className="mb-3">
@@ -1097,23 +1125,22 @@ export default function PatientDetailPage() {
           )}
 
           {clinicalNotes.length === 0 ? (
-            <p className="text-xs text-slate-400">
-              Aún no hay notas de evolución para este paciente.
-            </p>
+            <p className="text-xs text-slate-400">Aún no hay notas de evolución para este paciente.</p>
           ) : (
             <div className="space-y-2.5 text-xs max-h-72 overflow-y-auto pr-1">
               {clinicalNotes.map((n) => (
                 <div key={n.id} className="border border-slate-200 rounded-xl p-3 min-w-0">
                   <div className="flex items-center justify-between gap-2 mb-1">
-                    <span className="text-[11px] text-slate-500">
-                      {formatDateTime(n.created_at)}
-                    </span>
-
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[11px] text-slate-500">{formatDateTime(n.created_at)}</span>
+                      {renderClinicBadge(n.clinic_id)}
+                    </div>
                     {canWriteClinicalNotes && (
                       <button
                         type="button"
+                        disabled={busyAction}
                         onClick={() => handleDeleteClinicalNote(n.id)}
-                        className="whitespace-nowrap text-xs text-rose-600 hover:text-rose-700"
+                        className="whitespace-nowrap text-xs text-rose-600 hover:text-rose-700 disabled:opacity-60"
                       >
                         Eliminar
                       </button>
@@ -1130,10 +1157,8 @@ export default function PatientDetailPage() {
         <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 sm:p-5 md:col-span-2 min-w-0">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 mb-3">
             <h2 className="text-sm font-semibold text-slate-700">Archivos adjuntos</h2>
-
             <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
               <span className="whitespace-nowrap">{files.length} / 15 archivos</span>
-
               {canUploadPatientFiles ? (
                 <label className="whitespace-nowrap shrink-0 inline-flex items-center px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-medium hover:bg-emerald-700 cursor-pointer">
                   {uploadingFile ? "Subiendo..." : "Subir archivo(s)"}
@@ -1146,9 +1171,7 @@ export default function PatientDetailPage() {
                   />
                 </label>
               ) : (
-                <span className="text-[11px] text-slate-400">
-                  No tienes permisos para subir archivos.
-                </span>
+                <span className="text-[11px] text-slate-400">No tienes permisos para subir archivos.</span>
               )}
             </div>
           </div>
@@ -1158,9 +1181,7 @@ export default function PatientDetailPage() {
           {filesLoading ? (
             <p className="text-xs text-slate-400">Cargando archivos…</p>
           ) : files.length === 0 ? (
-            <p className="text-xs text-slate-400">
-              Aún no hay archivos adjuntos para este paciente.
-            </p>
+            <p className="text-xs text-slate-400">Aún no hay archivos adjuntos para este paciente.</p>
           ) : (
             <ul className="space-y-2.5 text-xs max-h-72 overflow-y-auto pr-1">
               {files.map((f) => (
@@ -1169,11 +1190,13 @@ export default function PatientDetailPage() {
                   className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 border border-slate-200 rounded-xl p-3 min-w-0"
                 >
                   <div className="flex-1 min-w-0">
-                    <div className="font-medium text-slate-800 truncate">{f.file_name}</div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-medium text-slate-800 truncate">{f.file_name}</span>
+                      {renderClinicBadge(f.clinic_id)}
+                    </div>
                     <div className="text-[11px] text-slate-500 break-words">
                       {f.file_type || "Tipo desconocido"} ·{" "}
-                      {f.file_size ? `${(f.file_size / 1024).toFixed(1)} KB` : "Tamaño desconocido"}{" "}
-                      ·{" "}
+                      {f.file_size ? `${(f.file_size / 1024).toFixed(1)} KB` : "Tamaño desconocido"} ·{" "}
                       {f.created_at
                         ? new Date(f.created_at).toLocaleString("es-MX", {
                             year: "numeric",
@@ -1185,7 +1208,6 @@ export default function PatientDetailPage() {
                         : ""}
                     </div>
                   </div>
-
                   <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
@@ -1194,12 +1216,12 @@ export default function PatientDetailPage() {
                     >
                       Ver / descargar
                     </button>
-
                     {canDeletePatientFiles && (
                       <button
                         type="button"
+                        disabled={busyAction}
                         onClick={() => handleDeleteFile(f)}
-                        className="whitespace-nowrap text-xs px-3 py-1.5 rounded-xl border border-rose-200 text-rose-700 hover:bg-rose-50"
+                        className="whitespace-nowrap text-xs px-3 py-1.5 rounded-xl border border-rose-200 text-rose-700 hover:bg-rose-50 disabled:opacity-60"
                       >
                         Eliminar
                       </button>
@@ -1208,13 +1230,6 @@ export default function PatientDetailPage() {
                 </li>
               ))}
             </ul>
-          )}
-
-          {files.length >= 15 && (
-            <p className="mt-2 text-[11px] text-amber-700">
-              Has alcanzado el máximo de 15 archivos para este paciente. Elimina alguno si
-              necesitas subir uno nuevo.
-            </p>
           )}
         </div>
       </div>
@@ -1225,9 +1240,7 @@ export default function PatientDetailPage() {
           <div className="bg-white rounded-2xl border border-slate-200 shadow-xl max-w-sm w-full p-5 text-center space-y-4">
             <div className="flex items-start justify-between gap-2 text-left">
               <div>
-                <h3 className="text-base font-semibold text-slate-900">
-                  Carnet Digital del Paciente
-                </h3>
+                <h3 className="text-base font-semibold text-slate-900">Carnet Digital del Paciente</h3>
                 <p className="text-xs text-slate-500">{patient.name}</p>
               </div>
               <button
@@ -1245,8 +1258,7 @@ export default function PatientDetailPage() {
             </div>
 
             <p className="text-xs text-slate-600">
-              Al escanear este código desde su celular, el paciente verá su próxima cita y pagos
-              realizados sin iniciar sesión.
+              Al escanear este código desde su celular, el paciente verá su próxima cita y pagos realizados sin iniciar sesión.
             </p>
 
             <div className="grid grid-cols-2 gap-2.5">
@@ -1276,18 +1288,7 @@ export default function PatientDetailPage() {
           onClose={() => setIsConsentOpen(false)}
           patient={patient}
           procedureType={procedureType}
-          onSaved={() => {
-            if (!activeClinic) return;
-            supabase
-              .from("patient_consents")
-              .select(
-                "id, procedure_type, signed_at, created_at, content, dentist_id, signature_data, clinic_id"
-              )
-              .eq("patient_id", patient.id)
-              .eq("clinic_id", activeClinic.id)
-              .order("created_at", { ascending: false })
-              .then(({ data }) => setConsents(data || []));
-          }}
+          onSaved={refreshConsents}
         />
       )}
     </div>
