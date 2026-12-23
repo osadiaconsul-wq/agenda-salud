@@ -55,6 +55,20 @@ function cleanPhoneForWhatsApp(rawPhone) {
   return digits;
 }
 
+function getStatusBadgeStyle(status) {
+  const normalized = String(status || "").trim().toLowerCase();
+  if (normalized.includes("cancel")) {
+    return "bg-rose-50 text-rose-700 border border-rose-200";
+  }
+  if (normalized.includes("complet") || normalized.includes("realiz") || normalized.includes("atendid")) {
+    return "bg-emerald-50 text-emerald-700 border border-emerald-200";
+  }
+  if (normalized.includes("confirm")) {
+    return "bg-sky-50 text-sky-700 border border-sky-200";
+  }
+  return "bg-amber-50 text-amber-800 border border-amber-200";
+}
+
 export default function PatientCarnetPage() {
   const { token } = useParams();
   const [data, setData] = useState(null);
@@ -109,28 +123,45 @@ export default function PatientCarnetPage() {
     };
   }, [token]);
 
-  const { nextAppointment, pastAppointments, totalPaid, payments, clinicsList } = useMemo(() => {
+  const {
+    nextAppointment,
+    futureAppointments,
+    pastAppointments,
+    totalPaid,
+    payments,
+    clinicsList,
+  } = useMemo(() => {
     const appointments = Array.isArray(data?.appointments) ? data.appointments : [];
     const paymentList = Array.isArray(data?.payments) ? data.payments : [];
     const linkedClinics = Array.isArray(data?.clinics) ? data.clinics : [];
-    const now = Date.now();
+    const threshold = Date.now() - 30 * 60 * 1000;
 
     const upcoming = appointments
       .filter((a) => {
         const status = String(a.status || "").toLowerCase();
         const isCancelled = status.includes("cancel");
         const ts = a.scheduled_at ? new Date(a.scheduled_at).getTime() : 0;
-        return !isCancelled && ts >= now - 30 * 60 * 1000;
+        return !isCancelled && ts >= threshold;
       })
       .sort((a, b) => new Date(a.scheduled_at) - new Date(b.scheduled_at));
 
     const nextAppt = upcoming[0] || null;
-    const pastAppts = appointments.filter((a) => !nextAppt || a.id !== nextAppt.id);
+    const futureAppts = upcoming.filter((a) => !nextAppt || a.id !== nextAppt.id);
+    const pastAppts = appointments
+      .filter((a) => {
+        if (nextAppt && a.id === nextAppt.id) return false;
+        const status = String(a.status || "").toLowerCase();
+        const isCancelled = status.includes("cancel");
+        const ts = a.scheduled_at ? new Date(a.scheduled_at).getTime() : 0;
+        return isCancelled || ts < threshold;
+      })
+      .sort((a, b) => new Date(b.scheduled_at) - new Date(a.scheduled_at));
 
     const paidSum = paymentList.reduce((acc, item) => acc + Number(item.amount || 0), 0);
 
     return {
       nextAppointment: nextAppt,
+      futureAppointments: futureAppts,
       pastAppointments: pastAppts,
       totalPaid: paidSum,
       payments: paymentList,
@@ -163,21 +194,45 @@ export default function PatientCarnetPage() {
   }
 
   const { patient, clinic, dentist } = data;
-  const clinicMap = new Map(clinicsList.map((c) => [c.id, c.name]));
-  if (clinic?.id && clinic?.name) clinicMap.set(clinic.id, clinic.name);
+  const clinicById = new Map(clinicsList.map((c) => [c.id, c]));
+  if (clinic?.id && !clinicById.has(clinic.id)) {
+    clinicById.set(clinic.id, clinic);
+  }
+
+  const resolveClinic = (row) =>
+    (row?.clinic_id && clinicById.get(row.clinic_id)) || clinic || null;
 
   const resolveClinicName = (row) =>
-    row?.clinic_name ||
-    clinicMap.get(row?.clinic_id) ||
-    clinic?.name ||
-    "Clínica";
+    row?.clinic_name || resolveClinic(row)?.name || "Clínica";
 
-  const clinicWhatsApp = cleanPhoneForWhatsApp(clinic?.whatsapp || clinic?.phone);
-  const waText = encodeURIComponent(
-    `Hola ${clinic?.name || "clínica"}, soy ${patient.name} (Expediente: ${
-      patient.expediente || "S/N"
-    }). Les escribo desde mi Carnet Digital.`
+  const nextClinic = nextAppointment ? resolveClinic(nextAppointment) : clinic;
+  const nextClinicName = nextAppointment ? resolveClinicName(nextAppointment) : clinic?.name;
+  const nextClinicWhatsApp = cleanPhoneForWhatsApp(
+    nextClinic?.whatsapp || nextClinic?.phone || clinic?.whatsapp || clinic?.phone
   );
+  const nextClinicPhone = nextClinic?.phone || clinic?.phone || "";
+
+  const buildWaUrl = (targetClinic, extraContext = "") => {
+    const phone = cleanPhoneForWhatsApp(
+      targetClinic?.whatsapp || targetClinic?.phone || clinic?.whatsapp || clinic?.phone
+    );
+    if (!phone) return "";
+    const clinicLabel = targetClinic?.name || "clínica";
+    const text = encodeURIComponent(
+      `Hola ${clinicLabel}, soy ${patient.name} (Expediente: ${
+        patient.expediente || "S/N"
+      }). Les escribo desde mi Carnet Digital${extraContext}.`
+    );
+    return `https://wa.me/${phone}?text=${text}`;
+  };
+
+  const primaryWaUrl = buildWaUrl(clinic);
+  const nextApptWaUrl = nextAppointment
+    ? buildWaUrl(
+        nextClinic,
+        ` para reagendar o confirmar mi cita del ${formatDateTime(nextAppointment.scheduled_at)}`
+      )
+    : "";
 
   return (
     <div className="min-h-screen bg-gradient-to-b from-teal-900 via-slate-900 to-slate-100 pb-10">
@@ -253,9 +308,9 @@ export default function PatientCarnetPage() {
             )}
 
             <div className="grid grid-cols-2 gap-2.5 pt-1">
-              {clinicWhatsApp && (
+              {primaryWaUrl && (
                 <a
-                  href={`https://wa.me/${clinicWhatsApp}?text=${waText}`}
+                  href={primaryWaUrl}
                   target="_blank"
                   rel="noreferrer"
                   className="flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold py-2.5 px-3 rounded-xl transition"
@@ -287,11 +342,15 @@ export default function PatientCarnetPage() {
             <div className="flex flex-wrap items-center justify-end gap-1.5">
               {nextAppointment && (
                 <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200">
-                  {resolveClinicName(nextAppointment)}
+                  {nextClinicName}
                 </span>
               )}
               {nextAppointment?.status && (
-                <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-teal-50 text-teal-700">
+                <span
+                  className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full ${getStatusBadgeStyle(
+                    nextAppointment.status
+                  )}`}
+                >
                   {nextAppointment.status}
                 </span>
               )}
@@ -299,17 +358,55 @@ export default function PatientCarnetPage() {
           </div>
 
           {nextAppointment ? (
-            <div className="bg-teal-50/70 border border-teal-100 rounded-xl p-3.5">
-              <p className="text-sm font-bold text-slate-900">
-                {formatDateTime(nextAppointment.scheduled_at)}
-              </p>
-              <p className="text-xs text-slate-600 mt-1">
-                Motivo:{" "}
-                <span className="font-medium">{nextAppointment.reason || "Consulta dental"}</span>
-              </p>
-              <p className="text-[11px] text-slate-500 mt-1">
-                Sucursal: <span className="font-medium">{resolveClinicName(nextAppointment)}</span>
-              </p>
+            <div className="bg-teal-50/70 border border-teal-100 rounded-xl p-3.5 space-y-2.5">
+              <div>
+                <p className="text-sm font-bold text-slate-900">
+                  {formatDateTime(nextAppointment.scheduled_at)}
+                </p>
+                <p className="text-xs text-slate-600 mt-1">
+                  Motivo:{" "}
+                  <span className="font-medium">{nextAppointment.reason || "Consulta dental"}</span>
+                </p>
+                <p className="text-[11px] text-slate-600 mt-1">
+                  Sucursal: <span className="font-semibold">{nextClinicName}</span>
+                </p>
+                {nextClinic?.address && (
+                  <p className="text-[11px] text-slate-500 flex items-start gap-1 mt-0.5">
+                    <MapPin className="w-3 h-3 shrink-0 mt-0.5 text-slate-400" />
+                    <span>{nextClinic.address}</span>
+                  </p>
+                )}
+              </div>
+
+              {(nextApptWaUrl || nextClinicPhone) && (
+                <div className="grid grid-cols-2 gap-2 pt-1 border-t border-teal-200/70">
+                  {nextApptWaUrl && (
+                    <a
+                      href={nextApptWaUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold py-2 px-2.5 rounded-lg transition"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5" />
+                      WhatsApp sucursal
+                    </a>
+                  )}
+                  {nextClinicPhone && (
+                    <a
+                      href={`tel:${nextClinicPhone}`}
+                      className="flex items-center justify-center gap-1.5 bg-white hover:bg-slate-50 text-slate-800 border border-slate-200 text-[11px] font-semibold py-2 px-2.5 rounded-lg transition"
+                    >
+                      <Phone className="w-3.5 h-3.5" />
+                      Llamar sucursal
+                    </a>
+                  )}
+                </div>
+              )}
+              {!nextClinicWhatsApp && !nextClinicPhone && (
+                <p className="text-[11px] text-slate-400">
+                  Sin teléfono directo registrado para esta sucursal.
+                </p>
+              )}
             </div>
           ) : (
             <div className="bg-slate-50 rounded-xl p-3.5 text-xs text-slate-500 flex items-center gap-2">
@@ -318,12 +415,54 @@ export default function PatientCarnetPage() {
             </div>
           )}
 
+          {/* Citas futuras adicionales */}
+          {futureAppointments.length > 0 && (
+            <div className="mt-3 pt-3 border-t border-slate-100">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-sky-700 mb-2">
+                Otras citas programadas ({futureAppointments.length})
+              </p>
+              <div className="space-y-2 max-h-40 overflow-y-auto pr-1">
+                {futureAppointments.map((appt) => {
+                  const apptClinic = resolveClinicName(appt);
+                  return (
+                    <div
+                      key={appt.id}
+                      className="flex items-center justify-between gap-2 text-xs bg-sky-50/50 border border-sky-100 rounded-lg px-3 py-2"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-medium text-slate-800">
+                          {formatDateTime(appt.scheduled_at)}
+                        </p>
+                        <p className="text-[11px] text-slate-500 truncate">
+                          {appt.reason || "Consulta"}
+                        </p>
+                      </div>
+                      <div className="flex flex-col items-end gap-1 shrink-0">
+                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-600">
+                          {apptClinic}
+                        </span>
+                        <span
+                          className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${getStatusBadgeStyle(
+                            appt.status
+                          )}`}
+                        >
+                          {appt.status || "Programada"}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Historial de citas pasadas o canceladas */}
           {pastAppointments.length > 0 && (
             <div className="mt-3 pt-3 border-t border-slate-100">
               <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-2">
-                Historial de citas ({pastAppointments.length})
+                Historial pasado o cancelado ({pastAppointments.length})
               </p>
-              <div className="space-y-2 max-h-40 overflow-y-auto pr-1">
+              <div className="space-y-2 max-h-44 overflow-y-auto pr-1">
                 {pastAppointments.map((appt) => {
                   const apptClinic = resolveClinicName(appt);
                   return (
@@ -343,8 +482,12 @@ export default function PatientCarnetPage() {
                         <span className="text-[10px] px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-600">
                           {apptClinic}
                         </span>
-                        <span className="text-[11px] text-slate-500 font-medium">
-                          {appt.status}
+                        <span
+                          className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${getStatusBadgeStyle(
+                            appt.status
+                          )}`}
+                        >
+                          {appt.status || "Completada"}
                         </span>
                       </div>
                     </div>
